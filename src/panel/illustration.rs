@@ -216,85 +216,63 @@ pub(super) fn quiet() -> impl IntoElement {
                             paint(window, face, white);
                             paint(window, accents, MINT);
 
-                            // The raised index covers the mouth. Keep the three curled
-                            // fingers together as the wrist moves gently up and down.
-                            let hand = |x, y| p(x, y + 5. * (1. - lift));
+                            // Raise the hand as a unit, keeping the index centered on the lips.
+                            let hand = |x, y| p(x, y + 4. * (1. - lift));
                             for filled in [true, false] {
                                 let mut shape = if filled {
                                     PathBuilder::fill()
                                 } else {
                                     pen(2.7)
                                 };
-                                shape.move_to(hand(104., 155.));
+                                shape.move_to(hand(80., 167.));
                                 shape.cubic_bezier_to(
-                                    hand(88., 126.),
-                                    hand(103., 146.),
-                                    hand(88., 139.),
+                                    hand(92., 142.),
+                                    hand(87., 158.),
+                                    hand(91., 153.),
                                 );
-                                shape.curve_to(hand(95., 114.), hand(88., 120.));
-                                shape.line_to(hand(101., 109.));
-                                // Index tilted towards the lips from the wrist.
-                                shape.line_to(hand(97.5, 72.));
+                                shape.line_to(hand(94., 123.));
+                                shape.curve_to(hand(98., 116.), hand(94.5, 118.));
+                                shape.line_to(hand(100., 74.));
                                 shape.cubic_bezier_to(
-                                    hand(111., 71.),
-                                    hand(97., 62.5),
-                                    hand(109.5, 61.),
+                                    hand(110., 74.),
+                                    hand(100.5, 67.),
+                                    hand(109.5, 67.),
                                 );
-                                shape.line_to(hand(115., 110.));
-                                // Successively shorter knuckles, with the fingertips tucked in.
+                                shape.line_to(hand(112.5, 111.5));
+                                shape.line_to(hand(125., 109.));
+                                shape.curve_to(hand(130., 112.), hand(129., 108.));
+                                shape.curve_to(hand(136., 112.), hand(133., 108.));
                                 shape.cubic_bezier_to(
-                                    hand(128., 113.),
-                                    hand(120., 104.),
-                                    hand(127., 107.),
+                                    hand(134., 149.),
+                                    hand(146., 123.),
+                                    hand(141., 139.),
                                 );
-                                shape.cubic_bezier_to(
-                                    hand(139., 118.),
-                                    hand(132., 109.),
-                                    hand(138., 112.),
-                                );
-                                shape.cubic_bezier_to(
-                                    hand(149., 126.),
-                                    hand(144., 115.),
-                                    hand(149., 119.),
-                                );
-                                shape.cubic_bezier_to(
-                                    hand(140., 155.),
-                                    hand(151., 143.),
-                                    hand(141., 144.),
-                                );
+                                shape.curve_to(hand(122., 167.), hand(123., 161.));
+                                shape.curve_to(hand(80., 167.), hand(101., 169.));
                                 shape.close();
                                 paint(window, shape, if filled { 0x15211e } else { MINT });
                             }
-                            let mut folds = pen(2.4);
-                            for (x, y, end) in
-                                [(115., 110., 123.), (128., 113., 126.), (139., 118., 129.)]
-                            {
-                                folds.move_to(hand(x, y));
-                                folds.line_to(hand(x + 1., end));
-                            }
-                            folds.move_to(hand(101., 109.));
-                            folds.line_to(hand(102., 121.));
-                            folds.curve_to(hand(107., 135.), hand(108., 127.));
+                            // Short overlapping contours suggest the fingers folded across the palm.
+                            let mut folds = pen(2.5);
+                            folds.move_to(hand(98., 116.));
+                            folds.curve_to(hand(112.5, 111.5), hand(100., 114.));
+                            folds.move_to(hand(130., 112.));
+                            folds.line_to(hand(130., 119.));
+                            folds.move_to(hand(104., 122.));
+                            folds.line_to(hand(130., 119.));
+                            folds.curve_to(hand(134., 124.), hand(135., 118.5));
+                            folds.line_to(hand(133., 135.));
+                            folds.curve_to(hand(129., 138.), hand(133., 138.));
+                            folds.move_to(hand(107., 128.));
+                            folds.line_to(hand(125., 128.));
+                            folds.curve_to(hand(129., 132.), hand(129., 128.));
+                            folds.line_to(hand(128., 140.));
+                            folds.curve_to(hand(125., 142.), hand(128., 143.));
+                            folds.line_to(hand(116., 141.));
+                            folds.move_to(hand(122., 135.));
+                            folds.curve_to(hand(116., 141.), hand(115., 133.));
+                            folds.curve_to(hand(109., 158.), hand(116., 151.));
                             paint(window, folds, MINT);
-                            let mut nail = pen(1.7);
-                            nail.move_to(hand(101., 76.));
-                            nail.line_to(hand(101., 72.));
-                            nail.cubic_bezier_to(
-                                hand(107.5, 71.5),
-                                hand(101., 67.),
-                                hand(107., 67.),
-                            );
-                            nail.line_to(hand(108., 75.5));
-                            nail.curve_to(hand(101., 76.), hand(104., 78.));
-                            paint(window, nail, 0x4eb59e);
-                            window.paint_quad(quad(
-                                Bounds::new(hand(100., 153.), size(px(45.), px(13.))),
-                                px(4.),
-                                rgb(0x1e4037),
-                                px(2.6),
-                                rgb(MINT),
-                                BorderStyle::Solid,
-                            ));
                         },
                     )
                     .size_full(),
