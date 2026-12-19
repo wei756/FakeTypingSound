@@ -1,4 +1,7 @@
-use crate::sound::{Bank, Mixer, RECORD_SECS};
+use crate::{
+    denoise,
+    sound::{Bank, Mixer, RECORD_SECS},
+};
 use anyhow::{Context, Result, bail, ensure};
 use cpal::{
     BufferSize, Device, ErrorKind, FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
@@ -11,6 +14,9 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+pub const QUIET_SECS: usize = 2;
+pub const TAKE_SECS: usize = QUIET_SECS + RECORD_SECS;
 
 pub struct Input {
     pub id: String,
@@ -96,6 +102,27 @@ pub struct Capture {
     started: Instant,
 }
 
+// A single microphone stream avoids restarting the device or changing gain
+// between stages. Split at the exact frame boundary, independent of UI timing.
+pub struct Recording {
+    samples: Vec<f32>,
+    rate: u32,
+}
+
+impl Recording {
+    pub fn process(self) -> Result<Bank> {
+        let quiet_frames = self.rate as usize * QUIET_SECS;
+        ensure!(
+            self.samples.len() > quiet_frames + self.rate as usize * 7 / 10,
+            "타건음을 조금 더 길게 녹음해 주세요."
+        );
+        let (quiet, typing) = self.samples.split_at(quiet_frames);
+        let filtered = denoise::reduce(quiet, typing, self.rate)
+            .context("배경 소음을 처리할 수 없습니다. 다시 녹음해 주세요.")?;
+        Bank::extract(filtered, self.rate)
+    }
+}
+
 impl Capture {
     pub fn start(input: &Input) -> Result<Self> {
         let device = &input.device;
@@ -107,7 +134,7 @@ impl Capture {
             channels > 0 && (8000..=192000).contains(&rate),
             "지원하지 않는 마이크 형식입니다."
         );
-        let limit = rate as usize * RECORD_SECS;
+        let limit = rate as usize * TAKE_SECS;
         let take = Arc::new(Take {
             samples: Mutex::new(Vec::with_capacity(limit)),
             ..Default::default()
@@ -154,13 +181,16 @@ impl Capture {
 
     pub fn failed(&self) -> bool {
         self.failed.load(Relaxed)
-            || self.started.elapsed() > Duration::from_secs(RECORD_SECS as u64 + 2)
+            || self.started.elapsed() > Duration::from_secs(TAKE_SECS as u64 + 2)
     }
 
-    pub fn finish(self) -> Result<Bank> {
+    pub fn finish(self) -> Recording {
         drop(self.stream);
-        let data = std::mem::take(&mut *self.take.samples.lock().unwrap());
-        Bank::extract(data, self.rate)
+        let samples = std::mem::take(&mut *self.take.samples.lock().unwrap());
+        Recording {
+            samples,
+            rate: self.rate,
+        }
     }
 }
 
@@ -253,16 +283,25 @@ mod tests {
         let take = Take::default();
         let mut rng = fastrand::Rng::with_seed(725);
         let mut data = Vec::new();
-        for frame in 0..RECORD_SECS * rate {
+        for frame in 0..TAKE_SECS * rate {
             let t = (frame % (rate / 2)) as f32 / rate as f32;
-            let tone = (t * 7400.).sin() * (-t * 105.).exp() * 0.45;
+            let tone = if frame >= QUIET_SECS * rate {
+                (t * 7400.).sin() * (-t * 105.).exp() * 0.45
+            } else {
+                0.
+            };
             let noise = (rng.f32() - 0.5) * 0.003;
             data.extend([tone + noise, 0.5 * tone + noise]);
         }
         for chunk in data.chunks(960) {
-            take.append(chunk, 2, rate * RECORD_SECS);
+            take.append(chunk, 2, rate * TAKE_SECS);
         }
-        let bank = Bank::extract(take.samples.into_inner().unwrap(), rate as u32).unwrap();
+        let bank = Recording {
+            samples: take.samples.into_inner().unwrap(),
+            rate: rate as u32,
+        }
+        .process()
+        .unwrap();
         // The first attack is in the short noise baseline interval.
         assert_eq!(bank.clips.len(), 15);
         let restored = Arc::new(Bank::decode(&bank.encode()).unwrap());
@@ -272,6 +311,74 @@ mod tests {
         mixer.render(&mut out, 80);
         assert!(out.iter().any(|x| x.abs() > 0.25));
         assert!(out[rate / 4..].iter().all(|x| *x == 0.));
+    }
+
+    #[test]
+    fn filtered_clip_tails_remain_quieter_after_normalization_and_save() {
+        let rate = 48000usize;
+        let mut rng = fastrand::Rng::with_seed(67);
+        let mut samples: Vec<_> = (0..TAKE_SECS * rate)
+            .map(|n| {
+                let phase = std::f32::consts::TAU * (n % rate) as f32 / rate as f32;
+                0.012 * (180. * phase).sin() + 0.025 * (rng.f32() - 0.5)
+            })
+            .collect();
+        // No strikes during either interval.
+        assert!(
+            Recording {
+                samples: samples.clone(),
+                rate: rate as u32
+            }
+            .process()
+            .is_err()
+        );
+        let typing = &mut samples[QUIET_SECS * rate..];
+        for part in typing.chunks_exact_mut(rate / 2) {
+            for (i, s) in part[rate / 4..].iter_mut().enumerate().take(rate / 10) {
+                let t = i as f32 / rate as f32;
+                *s += 0.35 * (-100. * t).exp() * (10500. * t).sin();
+            }
+        }
+        let original = Bank::extract(typing.to_vec(), rate as u32).unwrap();
+        let filtered = Recording {
+            samples,
+            rate: rate as u32,
+        }
+        .process()
+        .unwrap();
+        let restored = Bank::decode(&filtered.encode()).unwrap();
+        assert_eq!(restored.clips.len(), 16);
+        assert_eq!(restored.clips.len(), original.clips.len());
+        let tail_power = |bank: &Bank| -> f32 {
+            bank.clips
+                .iter()
+                .flat_map(|s| &s[rate * 13 / 100..rate * 17 / 100])
+                .map(|s| s * s)
+                .sum()
+        };
+        let reduction = 10.0 * (tail_power(&original) / tail_power(&restored)).log10();
+        println!("Noise reduction after saving normalized clips: {reduction:.1} dB");
+        assert!(reduction > 10.);
+    }
+
+    #[test]
+    fn rejects_incomplete_quiet_pass_and_no_keystrokes() {
+        let rate = 48000;
+        for frames in [rate, rate * QUIET_SECS, rate * TAKE_SECS] {
+            let mut samples = vec![0.; frames];
+            // Loud events in the reference must not be saved as strikes.
+            for i in 1..=4 {
+                samples[i * rate / 5] = 0.75;
+            }
+            assert!(
+                Recording {
+                    samples,
+                    rate: rate as u32
+                }
+                .process()
+                .is_err()
+            );
+        }
     }
 
     #[test]

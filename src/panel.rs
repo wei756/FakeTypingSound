@@ -1,5 +1,5 @@
 use crate::{
-    audio::{self, Capture, Input, Player},
+    audio::{self, Capture, Input, Player, QUIET_SECS, TAKE_SECS},
     sound::{Bank, RECORD_SECS},
     startup,
     storage::{self, Preferences},
@@ -64,6 +64,7 @@ struct Panel {
     draft: Option<Arc<Bank>>,
     countdown: u8,
     capture: Option<Capture>,
+    processing: bool,
     peak: f32,
     seconds: f32,
     preview: Option<Player>,
@@ -96,6 +97,7 @@ impl Panel {
             draft: None,
             countdown: 0,
             capture: None,
+            processing: false,
             seconds: 0.,
             peak: 0.,
             preview: None,
@@ -133,7 +135,7 @@ impl Panel {
                 self.settings.save()?;
             }
             Action::Record => self.count_down(cx)?,
-            Action::Finish => self.finish()?,
+            Action::Finish => self.finish(cx),
             Action::Cancel => {
                 self.generation += 1;
                 if !self.busy() {
@@ -141,6 +143,7 @@ impl Panel {
                 }
                 self.countdown = 0;
                 self.capture = None;
+                self.processing = false;
                 self.preview = None;
                 self.seconds = 0.;
                 self.peak = 0.;
@@ -181,7 +184,11 @@ impl Panel {
     }
 
     fn busy(&self) -> bool {
-        self.countdown > 0 || self.capture.is_some()
+        self.countdown > 0 || self.capture.is_some() || self.processing
+    }
+
+    fn measuring_noise(&self) -> bool {
+        self.capture.is_some() && self.seconds < QUIET_SECS as f32
     }
 
     fn count_down(&mut self, cx: &mut Context<Self>) -> Result<()> {
@@ -263,7 +270,7 @@ impl Panel {
                     } else {
                         this.peak = capture.peak().max(this.peak * 0.81);
                         this.seconds = capture.seconds();
-                        if this.seconds >= RECORD_SECS as f32 {
+                        if this.seconds >= TAKE_SECS as f32 {
                             this.act(Action::Finish, cx);
                         }
                     }
@@ -279,14 +286,36 @@ impl Panel {
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<()> {
-        if let Some(capture) = self.capture.take() {
-            let result = capture.finish();
-            self.peak = 0.;
-            tray::reload();
-            self.draft = Some(Arc::new(result?));
+    fn finish(&mut self, cx: &mut Context<Self>) {
+        if self.measuring_noise() {
+            return;
         }
-        Ok(())
+        let Some(capture) = self.capture.take() else {
+            return;
+        };
+        let recording = capture.finish();
+        self.peak = 0.;
+        self.processing = true;
+        let generation = self.generation;
+        let work = cx
+            .background_executor()
+            .spawn(async move { recording.process() });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                this.processing = false;
+                tray::reload();
+                match result {
+                    Ok(bank) => this.draft = Some(Arc::new(bank)),
+                    Err(e) => this.error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn preview(&mut self, cx: &mut Context<Self>) -> Result<()> {

@@ -270,6 +270,12 @@ impl Panel {
 
     fn recording(&self, cx: &mut Context<Self>) -> Div {
         let recording = self.capture.is_some();
+        let quiet = self.measuring_noise();
+        let (elapsed, duration) = if quiet {
+            (self.seconds, QUIET_SECS)
+        } else {
+            ((self.seconds - QUIET_SECS as f32).max(0.), RECORD_SECS)
+        };
         let counting = self.countdown > 0;
         let review = self.draft.is_some() && !self.busy();
         let has_audio = self.bank.is_some() || review;
@@ -278,23 +284,32 @@ impl Panel {
             .as_ref()
             .or(self.bank.as_ref())
             .map_or(0, |b| b.clips.len());
-        let (title, subtitle) = if counting {
+        let (title, subtitle) = if self.processing {
+            (
+                "배경 소음 제거 중",
+                "묵음 구간과 타건음을 비교하고 있어요.".to_string(),
+            )
+        } else if counting {
             (
                 "녹음 준비",
-                "카운트다운이 끝나면 키를 하나씩 천천히 눌러 주세요.".to_owned(),
+                format!(
+                    "먼저 {QUIET_SECS}초간 주변 소리를 녹음합니다. 말하거나 키를 누르지 마세요."
+                ),
+            )
+        } else if quiet {
+            (
+                "1단계 · 묵음 녹음 중",
+                format!("키를 누르지 말고 조용히 기다려 주세요.   {elapsed:.1} / {duration}초"),
             )
         } else if recording {
             (
-                "지금 키보드를 눌러 주세요",
-                format!(
-                    "말하지 않고 키를 한 번씩 천천히 눌러 주세요.   {:.1} / {RECORD_SECS}초",
-                    self.seconds
-                ),
+                "2단계 · 지금 키보드를 눌러 주세요",
+                format!("여러 키를 한 번씩 천천히 눌러 주세요.   {elapsed:.1} / {duration}초"),
             )
         } else if review {
             (
                 "새 타건음 확인",
-                format!("타건음 {count}개를 찾았어요. 미리 듣고 마음에 들면 저장하세요."),
+                format!("배경 소음을 줄인 타건음 {count}개를 미리 듣고 저장하세요."),
             )
         } else if has_audio {
             (
@@ -305,7 +320,7 @@ impl Panel {
             (
                 "타건음 녹음",
                 format!(
-                    "{COUNTDOWN_SECS}초 카운트다운 후 {RECORD_SECS}초 동안 여러 키를 하나씩 천천히 눌러 주세요."
+                    "{COUNTDOWN_SECS}초 카운트다운 후 묵음 {QUIET_SECS}초, 타건음 {RECORD_SECS}초를 차례로 녹음합니다."
                 ),
             )
         };
@@ -325,6 +340,22 @@ impl Panel {
                                 .child(self.countdown.to_string()),
                         )
                         .child(bold().child("초 후 녹음 시작")),
+                )
+                .child(self.button(cx, Action::Cancel, "취소", true, false))
+        } else if quiet || self.processing {
+            let hint = if quiet {
+                "잠시 후 타건 녹음이 시작됩니다"
+            } else {
+                "타건음 분리 중"
+            };
+            row()
+                .gap(px(8.))
+                .child(
+                    small()
+                        .flex_1()
+                        .text_center()
+                        .text_color(rgb(MINT))
+                        .child(hint),
                 )
                 .child(self.button(cx, Action::Cancel, "취소", true, false))
         } else if recording {
@@ -383,10 +414,10 @@ impl Panel {
                 el.child(
                     div().w_full().h(px(3.)).rounded_full().bg(rgb(LINE)).child(
                         div()
-                            .w(relative(self.seconds / RECORD_SECS as f32))
+                            .w(relative((elapsed / duration as f32).min(1.)))
                             .h_full()
                             .rounded_full()
-                            .bg(rgb(CORAL)),
+                            .bg(rgb(if quiet { MINT } else { CORAL })),
                     ),
                 )
             })

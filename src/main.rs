@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod audio;
+mod denoise;
 mod panel;
 mod sound;
 mod startup;
