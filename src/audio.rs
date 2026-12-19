@@ -16,7 +16,9 @@ use std::{
 };
 
 mod monitor;
+mod waveform;
 pub use monitor::Monitor;
+pub use waveform::Waveform;
 
 const QUIET_SECS: usize = 5;
 
@@ -167,7 +169,7 @@ struct Take {
 
 impl Take {
     fn append(&self, input: impl Iterator<Item = f32>, limit: usize) {
-        // The UI reads only the atomics until the stream has stopped.
+        // The UI never locks the sample buffer while recording.
         let Ok(mut samples) = self.samples.lock() else {
             return;
         };
@@ -184,6 +186,7 @@ impl Take {
 pub struct Capture {
     stream: Stream,
     take: Arc<Take>,
+    waveform: waveform::Reader,
     rate: u32,
     phase: Phase,
     failed: Arc<AtomicBool>,
@@ -228,16 +231,24 @@ impl Capture {
         });
         let data = take.clone();
         let failed = Arc::new(AtomicBool::new(false));
-        let stream = input.stream(&format, &failed, move |frames| data.append(frames, limit))?;
+        let (mut observe, waveform) = waveform::channel(rate, phase.duration());
+        let stream = input.stream(&format, &failed, move |frames| {
+            data.append(frames.inspect(&mut observe), limit)
+        })?;
         stream.play()?;
         Ok(Self {
             stream,
             take,
+            waveform,
             rate,
             phase,
             failed,
             started: Instant::now(),
         })
+    }
+
+    pub fn update_waveform(&mut self, history: &mut Waveform) {
+        self.waveform.drain(history);
     }
 
     pub fn remaining(&self) -> (usize, f32) {

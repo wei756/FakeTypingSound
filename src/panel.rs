@@ -100,6 +100,7 @@ struct Panel {
     quiet: Option<Recording>,
     remaining: usize,
     remaining_fraction: f32,
+    waveform: audio::Waveform,
     capture: Option<Capture>,
     monitor: Option<Monitor>,
     peak: f32,
@@ -144,6 +145,7 @@ impl Panel {
             quiet: None,
             remaining: 0,
             remaining_fraction: 0.,
+            waveform: audio::Waveform::default(),
             capture: None,
             monitor: None,
             peak: 0.,
@@ -332,6 +334,9 @@ impl Panel {
     }
 
     fn enter(&mut self, target: Screen, cx: &mut Context<Self>) {
+        if matches!(self.screen, Screen::Recording(_)) {
+            self.waveform = audio::Waveform::default();
+        }
         self.screen = target;
         self.leaving = false;
         self.transition_id += 1;
@@ -476,7 +481,7 @@ impl Panel {
                 }
             }
             Screen::Recording(phase) => {
-                let Some(capture) = &self.capture else {
+                let Some(capture) = &mut self.capture else {
                     return false;
                 };
                 if capture.failed() {
@@ -488,6 +493,7 @@ impl Panel {
                 }
                 self.peak = capture.peak().max(self.peak * 0.81);
                 let (seconds, fraction) = capture.remaining();
+                capture.update_waveform(&mut self.waveform);
                 self.remaining = seconds;
                 self.remaining_fraction = fraction;
                 if seconds == 0 {

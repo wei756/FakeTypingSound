@@ -433,15 +433,21 @@ impl Panel {
             ))
     }
 
-    fn recording(&self, phase: Phase) -> Div {
+    fn recording(&self, phase: Phase, compact: bool) -> Div {
         centered()
-            .gap(px(26.))
+            .gap(px(if compact { 12. } else { 24. }))
             .child(heading(match phase {
                 Phase::Quiet => "아무 소리도 내지 마세요.",
                 Phase::Typing => "타자를 천천히 입력해주세요.",
             }))
             .child(illustration::timer(self.remaining, self.remaining_fraction))
-            .child(div().w(px(360.)).child(self.meter()))
+            .child(
+                col()
+                    .w(px(360.))
+                    .gap(px(12.))
+                    .child(self.meter())
+                    .child(illustration::waveform(self.waveform, compact)),
+            )
     }
 
     fn review(&self, cx: &mut Context<Self>) -> Div {
@@ -655,7 +661,7 @@ enum ButtonStyle {
 }
 
 impl Render for Panel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = match self.screen {
             Screen::Welcome => centered().gap(px(42.)).child(brand(0)).child(self.primary(
                 cx,
@@ -670,7 +676,9 @@ impl Render for Panel {
                 .gap(px(28.))
                 .child(heading("곧 녹음이 시작됩니다."))
                 .child(illustration::countdown(Phase::COUNTDOWN, self.remaining)),
-            Screen::Recording(phase) => self.recording(phase),
+            Screen::Recording(phase) => {
+                self.recording(phase, window.viewport_size().height < px(480.))
+            }
             Screen::Review => self.review(cx),
             Screen::Main => self.main_screen(cx),
             Screen::Delete => self.delete(cx),

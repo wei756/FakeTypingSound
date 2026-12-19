@@ -129,6 +129,49 @@ pub(super) fn timer(seconds: usize, fraction: f32) -> impl IntoElement {
         )
 }
 
+pub(super) fn waveform(history: crate::audio::Waveform, compact: bool) -> impl IntoElement {
+    let graph = canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let left = bounds.origin.x;
+            let middle = bounds.center().y;
+            let step = bounds.size.width / history.columns.len() as f32;
+            let height = bounds.size.height * 0.5 - px(3.);
+            let x = |i: usize| left + step * (i as f32 + 0.5);
+            let mut baseline = pen(1.);
+            baseline.move_to(point(left, middle));
+            baseline.line_to(point(left + bounds.size.width, middle));
+            paint(window, baseline, 0x464646);
+
+            if history.len == 0 {
+                return;
+            }
+            // Compress only the drawing so a low room tone is still visible.
+            let amplitude = |sample: f32| height * sample.abs().sqrt() + px(0.65);
+            let mut envelope = PathBuilder::fill();
+            let first = history.columns.len() - history.len;
+            envelope.move_to(point(x(first) - step * 0.5, middle));
+            let visible = history.columns.iter().enumerate().skip(first);
+            for (i, &(_, high)) in visible.clone() {
+                envelope.line_to(point(x(i), middle - amplitude(high)));
+            }
+            envelope.line_to(point(left + bounds.size.width, middle));
+            for (i, &(low, _)) in visible.rev() {
+                envelope.line_to(point(x(i), middle + amplitude(low)));
+            }
+            envelope.close();
+            paint(window, envelope, MINT);
+        },
+    )
+    .size_full();
+    div()
+        .w_full()
+        .h(px(if compact { 50. } else { 80. }))
+        .rounded(px(8.))
+        .bg(rgb(0x1d1d1d))
+        .child(graph)
+}
+
 pub(super) fn quiet() -> impl IntoElement {
     div()
         .w(px(210.))
