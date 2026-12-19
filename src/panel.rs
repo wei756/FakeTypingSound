@@ -156,6 +156,7 @@ impl Panel {
     }
 
     fn refresh(&mut self) -> Result<()> {
+        self.inputs.clear();
         self.inputs = audio::inputs().context("입력 장치 목록을 불러오지 못했습니다.")?;
         self.selected = self
             .inputs
@@ -225,7 +226,6 @@ impl Panel {
             Action::ConfirmDelete => {
                 if self.screen == Screen::Delete && self.bank.is_some() {
                     storage::delete_bank()?;
-                    self.bank = None;
                     tray::reload();
                     self.go(Screen::Welcome, cx);
                 }
@@ -298,6 +298,10 @@ impl Panel {
         self.peak = 0.;
         match target {
             Screen::Welcome | Screen::Main => {
+                // The delete confirmation still needs the clip count during its fade-out.
+                if target == Screen::Welcome {
+                    self.bank = None;
+                }
                 self.quiet = None;
                 self.draft = None;
                 self.inputs.clear();

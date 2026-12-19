@@ -588,6 +588,8 @@ impl Panel {
             .child(
                 row()
                     .id("listen")
+                    .w(px(84.))
+                    .flex_shrink_0()
                     .gap(px(7.))
                     .cursor_pointer()
                     .text_color(rgb(SOFT))
