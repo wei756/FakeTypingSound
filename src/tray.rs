@@ -237,7 +237,6 @@ impl Resident {
         } else {
             listen(self.hwnd, true)?;
             self.listening = true;
-            self.status("재생 켜짐");
             self.prepare();
         }
         Ok(())
@@ -249,7 +248,7 @@ impl Resident {
                 Ok(player) => {
                     self.player = Some(player);
                     self.retry = None;
-                    self.status("재생 켜짐");
+                    self.show_volume_status();
                 }
                 Err(_) => self.output_failed(),
             }
@@ -260,6 +259,14 @@ impl Resident {
         self.player = None;
         self.retry = Some(Instant::now() + Duration::from_secs(2));
         self.status("출력 장치 확인 필요");
+    }
+
+    fn show_volume_status(&mut self) {
+        self.status(if self.volume == 0 {
+            "음소거"
+        } else {
+            "재생 켜짐"
+        });
     }
 
     fn strike(&mut self) {
@@ -347,9 +354,13 @@ impl Resident {
                         }
                     }
                     VOLUME => {
+                        let muted = self.volume == 0;
                         self.volume = msg.wParam.min(100) as u8;
                         if let Some(p) = &self.player {
                             p.set_volume(self.volume);
+                            if muted != (self.volume == 0) {
+                                self.show_volume_status();
+                            }
                         }
                     }
                     WM_TIMER if msg.wParam == IDLE => {

@@ -166,6 +166,11 @@ impl Mixer {
 
     pub fn render(&mut self, dst: &mut [f32], volume: u8) {
         dst.fill(0.);
+        let target = volume as f32 / 100.;
+        if self.voices.iter().all(|v| v.gain == 0.) {
+            self.volume = target;
+            return;
+        }
         for voice in &mut self.voices {
             if voice.gain == 0. {
                 continue;
@@ -182,7 +187,6 @@ impl Mixer {
                 voice.offset += voice.speed;
             }
         }
-        let target = volume as f32 / 100.;
         for s in dst {
             self.volume += (target - self.volume) * 0.01;
             let x = *s * self.volume;

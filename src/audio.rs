@@ -246,6 +246,34 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn noisy_stereo_take_survives_save_and_mono_playback() {
+        let rate = 48000;
+        let take = Take::default();
+        let mut rng = fastrand::Rng::with_seed(725);
+        let mut data = Vec::new();
+        for frame in 0..RECORD_SECS * rate {
+            let t = (frame % (rate / 2)) as f32 / rate as f32;
+            let tone = (t * 7400.).sin() * (-t * 105.).exp() * 0.45;
+            let noise = (rng.f32() - 0.5) * 0.003;
+            data.extend([tone + noise, 0.5 * tone + noise]);
+        }
+        for chunk in data.chunks(960) {
+            take.append(chunk, 2, rate * RECORD_SECS);
+        }
+        let bank = Bank::extract(take.samples.into_inner().unwrap(), rate as u32).unwrap();
+        // First attack is in the ignored mouse-click interval.
+        assert_eq!(bank.clips.len(), 15);
+        let restored = Arc::new(Bank::decode(&bank.encode()).unwrap());
+        let mut mixer = Mixer::new(restored, 80);
+        let mut out = vec![0.; rate / 2];
+        mixer.strike();
+        mixer.render(&mut out, 80);
+        assert!(out.iter().any(|x| x.abs() > 0.25));
+        assert!(out[rate / 4..].iter().all(|x| *x == 0.));
+    }
+
     #[test]
     fn capture_downmix_meter_and_cap() {
         let take = Take::default();

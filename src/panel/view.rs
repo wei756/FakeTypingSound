@@ -75,9 +75,13 @@ impl Panel {
     fn header(&self) -> Div {
         let (status, color, bg) = if self.capture.is_some() {
             ("녹음 중", CORAL, 0x3c282a)
+        } else if self.draft.is_some() {
+            ("저장 대기", MINT, 0x153832)
         } else if self.bank.is_none() {
             ("녹음 대기", SOFT, CARD)
-        } else if self.settings.enabled && self.settings.volume > 0 {
+        } else if self.settings.volume == 0 {
+            ("음소거", SOFT, CARD)
+        } else if self.settings.enabled {
             ("재생 켜짐", MINT, 0x153832)
         } else {
             ("재생 꺼짐", SOFT, CARD)
@@ -309,7 +313,7 @@ impl Panel {
             (
                 "지금 키보드를 눌러 주세요",
                 format!(
-                    "타건음 사이에 잠깐씩 쉬어 주세요.   {:.1} / {RECORD_SECS}초",
+                    "말하지 않고 키를 한 번씩 천천히 눌러 주세요.   {:.1} / {RECORD_SECS}초",
                     self.seconds
                 ),
             )
