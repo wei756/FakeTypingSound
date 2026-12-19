@@ -605,10 +605,28 @@ impl Panel {
         .h(px(24.));
         row()
             .gap(px(12.))
+            .child(small().child("볼륨"))
+            .child(div().flex_1().cursor_pointer().child(track).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
+                    this.dragging = true;
+                    this.change_volume(e.position.x, cx);
+                }),
+            ))
+            .child(
+                bold()
+                    .w(px(41.))
+                    .text_right()
+                    .font_family("Segoe UI")
+                    .text_color(rgb(MINT))
+                    .child(format!("{}%", self.settings.volume)),
+            )
             .child(
                 row()
                     .id("listen")
                     .w(px(84.))
+                    .h(px(26.))
+                    .justify_center()
                     .flex_shrink_0()
                     .gap(px(7.))
                     .cursor_pointer()
@@ -625,22 +643,6 @@ impl Panel {
                         "미리 듣기"
                     }))
                     .on_click(cx.listener(|this, _, _, cx| this.act(Action::Preview, cx))),
-            )
-            .child(small().child("볼륨"))
-            .child(div().flex_1().cursor_pointer().child(track).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
-                    this.dragging = true;
-                    this.change_volume(e.position.x, cx);
-                }),
-            ))
-            .child(
-                bold()
-                    .w(px(41.))
-                    .text_right()
-                    .font_family("Segoe UI")
-                    .text_color(rgb(MINT))
-                    .child(format!("{}%", self.settings.volume)),
             )
     }
 }

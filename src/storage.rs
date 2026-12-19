@@ -35,7 +35,7 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
-            volume: 70,
+            volume: 40,
             enabled: true,
             input: String::new(),
         }
@@ -98,6 +98,18 @@ fn delete_bank_in(dir: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_defaults_to_forty_and_respects_saved_volume() {
+        assert_eq!(Preferences::default().volume, 40);
+        let missing: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(missing.volume, 40);
+        for volume in [0, 70, 100] {
+            let saved: Preferences =
+                serde_json::from_value(serde_json::json!({"volume": volume})).unwrap();
+            assert_eq!(saved.volume, volume);
+        }
+    }
 
     #[test]
     fn delete_only_the_recording_and_its_partial_write() -> Result<()> {
