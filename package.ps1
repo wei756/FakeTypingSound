@@ -75,12 +75,30 @@ try {
     [IO.File]::WriteAllText($noticePath, $notices.ToString(), [Text.Encoding]::UTF8)
     $exe = Join-Path $dist 'FakeTypingSound.exe'
     $guide = Join-Path $dist 'README.md'
-    Copy-Item -LiteralPath $release -Destination $exe -Force
+    if (!(Test-Path -LiteralPath $exe) -or (Get-FileHash -LiteralPath $release).Hash -ne (Get-FileHash -LiteralPath $exe).Hash) {
+        Copy-Item -LiteralPath $release -Destination $exe -Force
+    }
     Copy-Item -LiteralPath 'README.md' -Destination $guide -Force
 
-    # Never include a user's local data directory, even when packaging in place.
+    # Copy only the screenshots referenced by the offline guide.
+    $screens = [regex]::Matches([IO.File]::ReadAllText($guide), 'docs/screenshots/[a-z0-9-]+\.jpg') |
+        ForEach-Object { $_.Value } | Sort-Object -Unique
+    New-Item -ItemType Directory -Path (Join-Path $dist 'docs/screenshots') -Force | Out-Null
+    foreach ($screen in $screens) {
+        Copy-Item -LiteralPath $screen -Destination (Join-Path $dist $screen) -Force
+    }
+
+    # Never archive the entire dist or docs directory, which may contain personal files.
     $zip = Join-Path $dist 'FakeTypingSound-Windows-x64.zip'
     Compress-Archive -LiteralPath $exe,$guide,$noticePath -DestinationPath $zip -Force
+    $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Update)
+    try {
+        foreach ($screen in $screens) {
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, (Join-Path $dist $screen), $screen)
+        }
+    } finally {
+        $archive.Dispose()
+    }
     Get-FileHash -Algorithm SHA256 -LiteralPath $zip,$exe
 } finally {
     Pop-Location
