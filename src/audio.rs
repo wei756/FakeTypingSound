@@ -1,0 +1,257 @@
+use crate::sound::{Bank, Mixer, RECORD_SECS};
+use anyhow::{Context, Result, bail, ensure};
+use cpal::{
+    BufferSize, Device, ErrorKind, FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
+    traits::{DeviceTrait, HostTrait, StreamTrait},
+};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+
+pub struct Input {
+    pub id: String,
+    pub label: String,
+    device: Device,
+}
+
+pub fn inputs() -> Result<Vec<Input>> {
+    let host = cpal::default_host();
+    let default_id = host.default_input_device().and_then(|d| d.id().ok());
+    let mut inputs = Vec::new();
+    for device in host.input_devices()? {
+        let Ok(id) = device.id() else { continue };
+        let Ok(desc) = device.description() else {
+            continue;
+        };
+        let label = if Some(&id) == default_id.as_ref() {
+            format!("{}  (기본)", desc.name())
+        } else {
+            desc.name().to_owned()
+        };
+        inputs.push(Input {
+            id: id.to_string(),
+            label,
+            device,
+        });
+    }
+    if let Some(default_id) = default_id {
+        let default_id = default_id.to_string();
+        inputs.sort_by_key(|d| d.id != default_id);
+    }
+    Ok(inputs)
+}
+
+fn watch_errors(flag: Arc<AtomicBool>) -> impl FnMut(cpal::Error) + Send + 'static {
+    move |err| {
+        if !matches!(
+            err.kind(),
+            ErrorKind::Xrun | ErrorKind::RealtimeDenied | ErrorKind::DeviceChanged
+        ) {
+            flag.store(true, Relaxed);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Take {
+    samples: Mutex<Vec<f32>>,
+    frames: AtomicU32,
+    peak: AtomicU32,
+}
+
+impl Take {
+    fn append<T: SizedSample>(&self, input: &[T], channels: usize, limit: usize)
+    where
+        f32: FromSample<T>,
+    {
+        // The UI reads only the atomics until the stream has stopped.
+        let Ok(mut samples) = self.samples.lock() else {
+            return;
+        };
+        let mut peak = 0.0_f32;
+        for frame in input.chunks_exact(channels).take(limit - samples.len()) {
+            let mono = frame.iter().map(|s| s.to_sample::<f32>()).sum::<f32>() / channels as f32;
+            let mono = if mono.is_finite() {
+                mono.clamp(-1., 1.)
+            } else {
+                0.
+            };
+            peak = peak.max(mono.abs());
+            samples.push(mono);
+        }
+        self.frames.store(samples.len() as u32, Relaxed);
+        self.peak.fetch_max(peak.to_bits(), Relaxed);
+    }
+}
+
+pub struct Capture {
+    stream: Stream,
+    take: Arc<Take>,
+    rate: u32,
+    failed: Arc<AtomicBool>,
+    started: Instant,
+}
+
+impl Capture {
+    pub fn start(input: &Input) -> Result<Self> {
+        let device = &input.device;
+        let format = device.default_input_config()?;
+        let config = format.config();
+        let channels = config.channels as usize;
+        let rate = config.sample_rate;
+        ensure!(
+            channels > 0 && (8000..=192000).contains(&rate),
+            "지원하지 않는 마이크 형식입니다."
+        );
+        let limit = rate as usize * RECORD_SECS;
+        let take = Arc::new(Take {
+            samples: Mutex::new(Vec::with_capacity(limit)),
+            ..Default::default()
+        });
+        let data = take.clone();
+        let failed = Arc::new(AtomicBool::new(false));
+        let errors = watch_errors(failed.clone());
+        macro_rules! stream {
+            ($ty:ty) => {
+                device.build_input_stream(
+                    config,
+                    move |s: &[$ty], _| data.append(s, channels, limit),
+                    errors,
+                    None,
+                )?
+            };
+        }
+        let stream = match format.sample_format() {
+            SampleFormat::F32 => stream!(f32),
+            SampleFormat::I16 => stream!(i16),
+            SampleFormat::I24 => stream!(cpal::I24),
+            SampleFormat::I32 => stream!(i32),
+            SampleFormat::U16 => stream!(u16),
+            SampleFormat::F64 => stream!(f64),
+            _ => bail!("지원하지 않는 마이크 형식입니다."),
+        };
+        stream.play()?;
+        Ok(Self {
+            stream,
+            take,
+            rate,
+            failed,
+            started: Instant::now(),
+        })
+    }
+
+    pub fn seconds(&self) -> f32 {
+        self.take.frames.load(Relaxed) as f32 / self.rate as f32
+    }
+
+    pub fn peak(&self) -> f32 {
+        f32::from_bits(self.take.peak.swap(0, Relaxed))
+    }
+
+    pub fn failed(&self) -> bool {
+        self.failed.load(Relaxed)
+            || self.started.elapsed() > Duration::from_secs(RECORD_SECS as u64 + 2)
+    }
+
+    pub fn finish(self) -> Result<Bank> {
+        drop(self.stream);
+        let data = std::mem::take(&mut *self.take.samples.lock().unwrap());
+        Bank::extract(data, self.rate)
+    }
+}
+
+#[derive(Default)]
+struct Control {
+    pending: AtomicU8,
+    volume: AtomicU8,
+}
+
+pub struct Player {
+    stream: Stream,
+    control: Arc<Control>,
+    failed: Arc<AtomicBool>,
+    playing: bool,
+}
+
+impl Player {
+    pub fn open(bank: Arc<Bank>, volume: u8) -> Result<Self> {
+        let device = cpal::default_host()
+            .default_output_device()
+            .context("기본 출력 장치가 없습니다.")?;
+        // WASAPI shared mode routes one mono channel to the speaker layout.
+        let config = StreamConfig {
+            channels: 1,
+            sample_rate: bank.rate,
+            buffer_size: BufferSize::Default,
+        };
+        let control = Arc::new(Control::default());
+        control.volume.store(volume, Relaxed);
+        let events = control.clone();
+        let failed = Arc::new(AtomicBool::new(false));
+        let mut mixer = Mixer::new(bank, volume);
+        let stream = device.build_output_stream(
+            config,
+            move |dst: &mut [f32], _| {
+                for _ in 0..events.pending.swap(0, Relaxed) {
+                    mixer.strike();
+                }
+                mixer.render(dst, events.volume.load(Relaxed));
+            },
+            watch_errors(failed.clone()),
+            None,
+        )?;
+        Ok(Self {
+            stream,
+            control,
+            failed,
+            playing: false,
+        })
+    }
+
+    pub fn set_volume(&self, volume: u8) {
+        self.control.volume.store(volume, Relaxed);
+    }
+
+    pub fn failed(&self) -> bool {
+        self.failed.load(Relaxed)
+    }
+
+    pub fn strike(&mut self) -> Result<()> {
+        ensure!(!self.failed(), "출력 장치를 다시 연결해 주세요.");
+        let _ = self
+            .control
+            .pending
+            .fetch_update(Relaxed, Relaxed, |n| Some((n + 1).min(16)));
+        if !self.playing {
+            self.stream.play()?;
+            self.playing = true;
+        }
+        Ok(())
+    }
+
+    pub fn pause(&mut self) {
+        if self.playing {
+            if self.stream.pause().is_err() {
+                self.failed.store(true, Relaxed);
+            }
+            self.playing = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn capture_downmix_meter_and_cap() {
+        let take = Take::default();
+        take.append(&[0.2f32, 0.6, 0.3, -0.3, 1., 1.], 2, 2);
+        assert_eq!(*take.samples.lock().unwrap(), vec![0.4, 0.]);
+        assert_eq!(f32::from_bits(take.peak.load(Relaxed)), 0.4);
+        assert_eq!(take.frames.load(Relaxed), 2);
+    }
+}
