@@ -131,7 +131,9 @@ impl Panel {
             .when(enabled && !self.inputs.is_empty(), |el| {
                 el.cursor_pointer()
                     .hover(|s| s.bg(rgb(0x131b26)))
-                    .on_click(cx.listener(|this, _, _, cx| this.act(Action::Devices, cx)))
+                    .when(!self.menu, |el| {
+                        el.on_click(cx.listener(|this, _, _, cx| this.act(Action::Devices, cx)))
+                    })
             });
         let refresh = row()
             .id("refresh")
@@ -163,6 +165,10 @@ impl Panel {
                     .rounded(px(9.))
                     .shadow_lg()
                     .occlude()
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.menu = false;
+                        cx.notify();
+                    }))
                     .children(self.inputs.iter().enumerate().map(|(i, input)| {
                         row()
                             .id(("input", i))
@@ -192,14 +198,6 @@ impl Panel {
             .child(selector)
             .child(refresh)
             .when(!enabled, |el| el.opacity(0.6))
-            .when(self.menu, |el| {
-                el.on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    // Dismiss only after a click has a chance to reach the list.
-                    if this.menu {
-                        cx.notify();
-                    }
-                }))
-            })
     }
 
     fn meter(&self) -> Div {

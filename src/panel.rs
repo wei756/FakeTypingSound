@@ -155,7 +155,9 @@ impl Panel {
                 next.enabled = !next.enabled;
                 next.save()?;
                 self.settings = next;
-                tray::reload();
+                if self.capture.is_none() {
+                    tray::reload();
+                }
             }
             Action::Startup => {
                 startup::set(!self.startup)

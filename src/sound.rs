@@ -106,8 +106,10 @@ impl Bank {
             );
             clips.push(
                 data[4..4 + 2 * n]
-                    .chunks_exact(2)
-                    .map(|s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|s| i16::from_le_bytes(*s) as f32 / 32768.)
                     .collect(),
             );
             data = &data[4 + 2 * n..];

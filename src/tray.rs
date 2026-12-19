@@ -192,19 +192,19 @@ struct Resident {
 
 impl Resident {
     fn open(&mut self) -> Result<()> {
-        if let Some(child) = &mut self.panel {
-            if child.try_wait()?.is_none() {
-                let hwnd = panel_window(child);
-                if !hwnd.is_null() {
-                    unsafe {
-                        if IsIconic(hwnd) != 0 {
-                            ShowWindow(hwnd, SW_RESTORE);
-                        }
-                        SetForegroundWindow(hwnd);
+        if let Some(child) = &mut self.panel
+            && child.try_wait()?.is_none()
+        {
+            let hwnd = panel_window(child);
+            if !hwnd.is_null() {
+                unsafe {
+                    if IsIconic(hwnd) != 0 {
+                        ShowWindow(hwnd, SW_RESTORE);
                     }
+                    SetForegroundWindow(hwnd);
                 }
-                return Ok(());
             }
+            return Ok(());
         }
         self.panel = Some(Command::new(env::current_exe()?).arg("--panel").spawn()?);
         Ok(())
@@ -449,9 +449,8 @@ pub fn run(background: bool) -> Result<()> {
     );
     let ready = app
         .load()
-        .map_err(|e| {
+        .inspect_err(|_| {
             app.status("설정 확인 필요");
-            e
         })
         .is_ok();
     if !background || !ready || app.bank.is_none() {
