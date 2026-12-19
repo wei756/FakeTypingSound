@@ -396,7 +396,7 @@ impl Resident {
                             && let Some((device, key)) = keyboard_input(msg.lParam)
                         {
                             let was_held = self.held.any();
-                            if self.held.update(device, key) {
+                            if self.held.update(device, key) && self.volume != 0 {
                                 self.timing.push(Instant::now());
                             }
                             if was_held != self.held.any() {

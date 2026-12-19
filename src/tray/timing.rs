@@ -6,10 +6,13 @@ use std::{
 
 const MIN_MS: u64 = 12;
 const MAX_MS: u64 = 82;
+const FOLLOW_UP_MIN_MS: u64 = 55;
+const FOLLOW_UP_MAX_MS: u64 = 125;
 const CAPACITY: usize = 16;
 
 pub(super) struct Timing {
     pending: VecDeque<Instant>,
+    follow_ups: VecDeque<Instant>,
     resume_at: Option<Instant>,
     rng: fastrand::Rng,
 }
@@ -18,6 +21,7 @@ impl Timing {
     pub(super) fn new() -> Self {
         Self {
             pending: VecDeque::with_capacity(CAPACITY),
+            follow_ups: VecDeque::with_capacity(2 * CAPACITY),
             resume_at: None,
             rng: fastrand::Rng::new(),
         }
@@ -25,6 +29,7 @@ impl Timing {
 
     pub(super) fn clear(&mut self) {
         self.pending.clear();
+        self.follow_ups.clear();
         self.resume_at = None;
     }
 
@@ -56,9 +61,29 @@ impl Timing {
         self.pending.push_back(due);
     }
 
+    fn schedule_follow_ups(&mut self, now: Instant) {
+        let mut due = now;
+        let count = self.rng.usize(1..=3);
+        for _ in 1..count {
+            if self.follow_ups.len() == 2 * CAPACITY {
+                break;
+            }
+            due += Duration::from_millis(self.rng.u64(FOLLOW_UP_MIN_MS..=FOLLOW_UP_MAX_MS));
+            let index = self.follow_ups.partition_point(|&t| t <= due);
+            self.follow_ups.insert(index, due);
+        }
+    }
+
     fn next(&self) -> Option<Instant> {
-        let first = *self.pending.front()?;
-        Some(self.resume_at.map_or(first, |resume| first.max(resume)))
+        // Reserve space for the first strike of a new press, even if another
+        // key's follow-up would otherwise play just before it.
+        let ready = |&due: &Instant| self.resume_at.map_or(due, |resume| due.max(resume));
+        let press = self.pending.front().map(ready);
+        let extra = self.follow_ups.front().map(ready);
+        match (press, extra) {
+            (Some(p), Some(e)) if e + Duration::from_millis(MIN_MS) <= p => Some(e),
+            _ => press.or(extra),
+        }
     }
 
     pub(super) fn wait_ms(&self, now: Instant) -> Option<u32> {
@@ -68,19 +93,34 @@ impl Timing {
 
     pub(super) fn pop_due(&mut self, now: Instant) -> bool {
         // Discard stale sounds after sleep or a blocked desktop.
-        while self
-            .pending
-            .front()
-            .is_some_and(|t| now.saturating_duration_since(*t) > Duration::from_millis(250))
-        {
-            self.pending.pop_front();
+        for queue in [&mut self.pending, &mut self.follow_ups] {
+            while queue
+                .front()
+                .is_some_and(|t| now.saturating_duration_since(*t) > Duration::from_millis(250))
+            {
+                queue.pop_front();
+            }
         }
         if self.next().is_none_or(|due| due > now) {
             return false;
         }
-        self.pending.pop_front();
+        if self.pending.front().is_some_and(|&t| t <= now) {
+            self.pending.pop_front();
+            // Only the first strike starts a group. Extras never spawn more.
+            self.schedule_follow_ups(now);
+        } else if self
+            .pending
+            .front()
+            .is_some_and(|&t| t < now + Duration::from_millis(MIN_MS))
+        {
+            // Waking late can close a gap that was available at scheduling time.
+            self.resume_at = self.pending.front().copied();
+            return false;
+        } else {
+            self.follow_ups.pop_front();
+        }
         // Avoid delivering a late batch in a single audio callback.
-        self.resume_at = (!self.pending.is_empty()).then(|| now + Duration::from_millis(MIN_MS));
+        self.resume_at = Some(now + Duration::from_millis(MIN_MS));
         true
     }
 }
@@ -97,22 +137,87 @@ mod tests {
     }
 
     #[test]
+    fn single_press_plays_one_to_three_separate_strikes() {
+        let mut timing = fixture();
+        let start = Instant::now();
+        let mut counts = [0; 3];
+        for i in 0..300 {
+            let input = start + Duration::from_secs(i);
+            timing.push(input);
+            let mut previous = input;
+            let mut count = 0;
+            while let Some(due) = timing.next() {
+                let delay = (due - previous).as_millis() as u64;
+                let expected = if count == 0 {
+                    MIN_MS..=MAX_MS
+                } else {
+                    FOLLOW_UP_MIN_MS..=FOLLOW_UP_MAX_MS
+                };
+                assert!(expected.contains(&delay));
+                assert!(timing.pop_due(due));
+                previous = due;
+                count += 1;
+                assert!(count <= 3);
+            }
+            assert!(count >= 1);
+            counts[count - 1] += 1;
+        }
+        assert!(counts.iter().all(|&n| n > 0));
+    }
+
+    #[test]
+    fn late_follow_up_never_delays_a_new_press() {
+        let mut timing = fixture();
+        let now = Instant::now();
+        let press = now + Duration::from_millis(20);
+        timing.follow_ups.push_back(now);
+        timing.pending.push_back(press);
+        assert!(!timing.pop_due(now + Duration::from_millis(15)));
+        assert_eq!(timing.next(), Some(press));
+        assert!(timing.pop_due(press));
+        assert!(timing.pending.is_empty());
+        assert_eq!(timing.next(), Some(press + Duration::from_millis(MIN_MS)));
+    }
+
+    #[test]
+    fn pending_follow_ups_can_be_cancelled_or_expire() {
+        let mut timing = fixture();
+        let now = Instant::now();
+        timing.follow_ups.push_back(now);
+        timing.clear();
+        assert_eq!(timing.wait_ms(now), None);
+        timing.follow_ups.push_back(now);
+        assert!(!timing.pop_due(now + Duration::from_secs(2)));
+        assert!(timing.follow_ups.is_empty());
+    }
+
+    #[test]
     fn regular_input_changes_rhythm_without_drift() {
         let start = Instant::now();
         for interval in [33u64, 65, 100, 170] {
             let mut timing = fixture();
             let mut output = Vec::new();
+            let mut previous = None;
+            let mut play = |timing: &mut Timing, due: Instant| {
+                let pending = timing.pending.len();
+                assert!(timing.pop_due(due));
+                if let Some(last) = previous {
+                    assert!(due.duration_since(last) >= Duration::from_millis(MIN_MS));
+                }
+                previous = Some(due);
+                if timing.pending.len() < pending {
+                    output.push(due);
+                }
+            };
             for i in 0..200 {
                 let now = start + Duration::from_millis(i * interval);
                 while let Some(due) = timing.next().filter(|t| *t <= now) {
-                    assert!(timing.pop_due(due));
-                    output.push(due);
+                    play(&mut timing, due);
                 }
                 timing.push(now);
             }
             while let Some(due) = timing.next() {
-                assert!(timing.pop_due(due));
-                output.push(due);
+                play(&mut timing, due);
             }
             assert_eq!(output.len(), 200);
             for (i, &time) in output.iter().enumerate() {
@@ -152,6 +257,13 @@ mod tests {
             assert!(timing.pop_due(wake));
             assert!(!timing.pop_due(wake));
             wake += Duration::from_millis(MIN_MS);
+        }
+        assert!(timing.pending.is_empty());
+        assert!(timing.follow_ups.iter().is_sorted());
+        let extras = timing.follow_ups.len();
+        assert!(extras <= 2 * CAPACITY);
+        for _ in 0..extras {
+            assert!(timing.pop_due(timing.next().unwrap()));
         }
         assert_eq!(timing.wait_ms(wake), None);
     }
