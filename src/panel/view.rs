@@ -85,7 +85,7 @@ impl Panel {
     }
 
     fn devices(&self, cx: &mut Context<Self>) -> Div {
-        let enabled = !self.busy();
+        let enabled = !self.busy() && !self.confirming_delete;
         let label = self
             .inputs
             .get(self.selected)
@@ -215,23 +215,11 @@ impl Panel {
         enabled: bool,
         primary: bool,
     ) -> impl IntoElement + use<> {
-        let base = if primary {
-            if action == Action::Finish {
-                CORAL
-            } else {
-                MINT
-            }
-        } else {
-            BUTTON
-        };
-        let selected = if primary {
-            if action == Action::Finish {
-                0xffb2aa
-            } else {
-                0x98f7de
-            }
-        } else {
-            HOVER
+        let (base, selected, text) = match action {
+            Action::Finish | Action::ConfirmDelete => (CORAL, 0xffb2aa, INK),
+            Action::RequestDelete => (BUTTON, 0x493333, CORAL),
+            _ if primary => (MINT, 0x98f7de, INK),
+            _ => (BUTTON, HOVER, TEXT),
         };
         row()
             .id(label)
@@ -242,7 +230,10 @@ impl Panel {
             .rounded(px(9.))
             .font_weight(FontWeight::BOLD)
             .bg(rgb(base))
-            .text_color(rgb(if primary { INK } else { TEXT }))
+            .text_color(rgb(text))
+            .when(action == Action::RequestDelete, |el| {
+                el.child(symbol("\u{e74d}"))
+            })
             .when(action == Action::Record, |el| {
                 el.child(dot(10., if primary { INK } else { CORAL }))
             })
@@ -284,7 +275,12 @@ impl Panel {
             .as_ref()
             .or(self.bank.as_ref())
             .map_or(0, |b| b.clips.len());
-        let (title, subtitle) = if self.processing {
+        let (title, subtitle) = if self.confirming_delete {
+            (
+                "저장한 타건음을 모두 삭제할까요?",
+                format!("타건음 {count}개는 복구할 수 없습니다. 볼륨과 장치 설정은 유지됩니다."),
+            )
+        } else if self.processing {
             (
                 "배경 소음 제거 중",
                 "묵음 구간과 타건음을 비교하고 있어요.".to_string(),
@@ -324,7 +320,13 @@ impl Panel {
                 ),
             )
         };
-        let actions = if counting {
+        let actions = if self.confirming_delete {
+            // Cancel occupies the original delete button's position on double-click.
+            row()
+                .gap(px(8.))
+                .child(self.button(cx, Action::ConfirmDelete, "전체 삭제", true, true))
+                .child(self.button(cx, Action::Cancel, "취소", true, false))
+        } else if counting {
             row()
                 .gap(px(8.))
                 .child(
@@ -391,6 +393,9 @@ impl Panel {
                     has_audio,
                     false,
                 ))
+                .when(self.can_delete(), |el| {
+                    el.child(self.button(cx, Action::RequestDelete, "녹음 삭제", true, false))
+                })
                 .when(review, |el| {
                     el.child(self.button(cx, Action::Cancel, "취소", true, false))
                 })

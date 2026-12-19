@@ -50,6 +50,8 @@ enum Action {
     Cancel,
     Apply,
     Preview,
+    RequestDelete,
+    ConfirmDelete,
     Playback,
     Startup,
 }
@@ -62,6 +64,7 @@ struct Panel {
     startup: bool,
     bank: Option<Arc<Bank>>,
     draft: Option<Arc<Bank>>,
+    confirming_delete: bool,
     countdown: u8,
     capture: Option<Capture>,
     processing: bool,
@@ -95,6 +98,7 @@ impl Panel {
             startup: startup::enabled().unwrap_or(false),
             bank,
             draft: None,
+            confirming_delete: false,
             countdown: 0,
             capture: None,
             processing: false,
@@ -136,6 +140,7 @@ impl Panel {
             }
             Action::Record => self.count_down(cx)?,
             Action::Finish => self.finish(cx),
+            Action::Cancel if self.confirming_delete => self.confirming_delete = false,
             Action::Cancel => {
                 self.generation += 1;
                 if !self.busy() {
@@ -160,6 +165,25 @@ impl Panel {
                 }
             }
             Action::Preview => self.preview(cx)?,
+            Action::RequestDelete => {
+                if self.can_delete() {
+                    self.generation += 1;
+                    self.preview = None;
+                    self.confirming_delete = true;
+                }
+            }
+            Action::ConfirmDelete => {
+                if self.confirming_delete && self.can_delete() {
+                    // Retain the original until the file removal has succeeded.
+                    storage::delete_bank()?;
+                    self.bank = None;
+                    self.confirming_delete = false;
+                    self.seconds = 0.;
+                    self.peak = 0.;
+                    // Reloading an empty bank stops playback and unregisters Raw Input.
+                    tray::reload();
+                }
+            }
             Action::Playback => {
                 let mut next = self.settings.clone();
                 next.enabled = !next.enabled;
@@ -185,6 +209,10 @@ impl Panel {
 
     fn busy(&self) -> bool {
         self.countdown > 0 || self.capture.is_some() || self.processing
+    }
+
+    fn can_delete(&self) -> bool {
+        self.bank.is_some() && self.draft.is_none() && !self.busy()
     }
 
     fn measuring_noise(&self) -> bool {
