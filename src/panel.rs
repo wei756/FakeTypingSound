@@ -1,24 +1,31 @@
 use crate::{
-    audio::{self, Capture, Input, Player, QUIET_SECS, TAKE_SECS},
-    sound::{Bank, RECORD_SECS},
+    audio::{self, Capture, Input, Phase, Player, Recording},
+    sound::Bank,
     startup,
     storage::{self, Preferences},
     tray,
 };
 use anyhow::{Context as _, Result, ensure};
 use gpui::{
-    App, Bounds, Context, Pixels, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px,
-    size,
+    App, Bounds, Context, FocusHandle, Pixels, TitlebarOptions, WindowBounds, WindowOptions,
+    prelude::*, px, size,
 };
-use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
+mod illustration;
 mod view;
 
-const COUNTDOWN_SECS: u8 = 3;
+const FADE_OUT: Duration = Duration::from_millis(125);
+const FADE_IN: Duration = Duration::from_millis(175);
 
 pub fn run() {
     gpui_platform::application().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(552.), px(655.)), cx);
+        let bounds = Bounds::centered(None, size(px(552.), px(596.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
@@ -28,7 +35,13 @@ pub fn run() {
             window_min_size: Some(size(px(500.), px(420.))),
             ..Default::default()
         };
-        let opening = cx.open_window(options, |_, cx| cx.new(|_| Panel::new()));
+        let opening = cx.open_window(options, |window, cx| {
+            cx.new(|cx| {
+                let focus = cx.focus_handle();
+                window.focus(&focus, cx);
+                Panel::new(focus)
+            })
+        });
         cx.spawn(async move |cx| match opening.await {
             Ok(_) => cx.update(|cx| cx.activate(true)),
             Err(e) => {
@@ -40,14 +53,27 @@ pub fn run() {
     });
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Screen {
+    Welcome,
+    Setup,
+    Prepare(Phase),
+    Countdown(Phase),
+    Recording(Phase),
+    Review,
+    Main,
+    Delete,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
+    Setup,
     Devices,
     Refresh,
     Select(usize),
-    Record,
-    Finish,
-    Cancel,
+    Instructions,
+    Start(Phase),
+    Back,
     Apply,
     Preview,
     RequestDelete,
@@ -57,6 +83,10 @@ enum Action {
 }
 
 struct Panel {
+    focus: FocusHandle,
+    screen: Screen,
+    leaving: bool,
+    transition_id: usize,
     inputs: Vec<Input>,
     selected: usize,
     menu: bool,
@@ -64,12 +94,10 @@ struct Panel {
     startup: bool,
     bank: Option<Arc<Bank>>,
     draft: Option<Arc<Bank>>,
-    confirming_delete: bool,
-    countdown: u8,
+    quiet: Option<Recording>,
+    remaining: usize,
     capture: Option<Capture>,
-    processing: bool,
     peak: f32,
-    seconds: f32,
     preview: Option<Player>,
     generation: u64,
     error: Option<String>,
@@ -78,7 +106,7 @@ struct Panel {
 }
 
 impl Panel {
-    fn new() -> Self {
+    fn new(focus: FocusHandle) -> Self {
         let mut error = None;
         let settings = Preferences::load().unwrap_or_else(|_| {
             error = Some("설정을 읽지 못해 기본값을 사용합니다.".into());
@@ -90,7 +118,16 @@ impl Panel {
                 None
             })
             .map(Arc::new);
-        let mut panel = Self {
+
+        Self {
+            focus,
+            screen: if bank.is_some() {
+                Screen::Main
+            } else {
+                Screen::Welcome
+            },
+            leaving: false,
+            transition_id: 0,
             inputs: Vec::new(),
             selected: 0,
             menu: false,
@@ -98,22 +135,24 @@ impl Panel {
             startup: startup::enabled().unwrap_or(false),
             bank,
             draft: None,
-            confirming_delete: false,
-            countdown: 0,
+            quiet: None,
+            remaining: 0,
             capture: None,
-            processing: false,
-            seconds: 0.,
             peak: 0.,
             preview: None,
             generation: 0,
             error,
             slider: Rc::default(),
             dragging: false,
-        };
-        if let Err(e) = panel.refresh() {
-            panel.error = Some(e.to_string());
         }
-        panel
+    }
+
+    fn home(&self) -> Screen {
+        if self.bank.is_some() {
+            Screen::Main
+        } else {
+            Screen::Welcome
+        }
     }
 
     fn refresh(&mut self) -> Result<()> {
@@ -126,11 +165,27 @@ impl Panel {
         Ok(())
     }
 
+    fn act(&mut self, action: Action, cx: &mut Context<Self>) {
+        if self.leaving {
+            return;
+        }
+        if self.menu && action == Action::Back {
+            self.menu = false;
+        } else {
+            self.error = None;
+            if let Err(e) = self.execute(action, cx) {
+                self.error = Some(e.to_string());
+            }
+        }
+        cx.notify();
+    }
+
     fn execute(&mut self, action: Action, cx: &mut Context<Self>) -> Result<()> {
         if action != Action::Devices {
             self.menu = false;
         }
         match action {
+            Action::Setup => self.go(Screen::Setup, cx),
             Action::Devices => self.menu = !self.menu,
             Action::Refresh => self.refresh()?,
             Action::Select(i) => {
@@ -138,50 +193,41 @@ impl Panel {
                 self.settings.input = self.inputs[i].id.clone();
                 self.settings.save()?;
             }
-            Action::Record => self.count_down(cx)?,
-            Action::Finish => self.finish(cx),
-            Action::Cancel if self.confirming_delete => self.confirming_delete = false,
-            Action::Cancel => {
-                self.generation += 1;
-                if !self.busy() {
-                    self.draft = None;
-                }
-                self.countdown = 0;
-                self.capture = None;
-                self.processing = false;
-                self.preview = None;
-                self.seconds = 0.;
-                self.peak = 0.;
-                tray::reload();
+            Action::Instructions => self.go(Screen::Prepare(Phase::Quiet), cx),
+            Action::Start(phase) => {
+                ensure!(
+                    self.screen == Screen::Prepare(phase)
+                        && self.inputs.get(self.selected).is_some(),
+                    "입력 장치를 확인해 주세요."
+                );
+                ensure!(
+                    phase == Phase::Quiet || self.quiet.is_some(),
+                    "묵음부터 다시 녹음해 주세요."
+                );
+                ensure!(
+                    tray::suspend(),
+                    "트레이가 종료되었습니다. 앱을 다시 실행해 주세요."
+                );
+                self.go(Screen::Countdown(phase), cx);
             }
+            Action::Back => self.back(cx),
             Action::Apply => {
                 if let Some(bank) = &self.draft {
                     self.settings.save()?;
                     storage::save_bank(bank)?;
                     self.bank = self.draft.take();
-                    self.preview = None;
-                    self.generation += 1;
                     tray::reload();
+                    self.go(Screen::Main, cx);
                 }
             }
             Action::Preview => self.preview(cx)?,
-            Action::RequestDelete => {
-                if self.can_delete() {
-                    self.generation += 1;
-                    self.preview = None;
-                    self.confirming_delete = true;
-                }
-            }
+            Action::RequestDelete => self.go(Screen::Delete, cx),
             Action::ConfirmDelete => {
-                if self.confirming_delete && self.can_delete() {
-                    // Retain the original until the file removal has succeeded.
+                if self.screen == Screen::Delete && self.bank.is_some() {
                     storage::delete_bank()?;
                     self.bank = None;
-                    self.confirming_delete = false;
-                    self.seconds = 0.;
-                    self.peak = 0.;
-                    // Reloading an empty bank stops playback and unregisters Raw Input.
                     tray::reload();
+                    self.go(Screen::Welcome, cx);
                 }
             }
             Action::Playback => {
@@ -189,9 +235,7 @@ impl Panel {
                 next.enabled = !next.enabled;
                 next.save()?;
                 self.settings = next;
-                if !self.busy() {
-                    tray::reload();
-                }
+                tray::reload();
             }
             Action::Startup => {
                 startup::set(!self.startup)
@@ -202,80 +246,126 @@ impl Panel {
         Ok(())
     }
 
-    fn act(&mut self, action: Action, cx: &mut Context<Self>) {
-        self.error = self.execute(action, cx).err().map(|e| e.to_string());
+    fn back(&mut self, cx: &mut Context<Self>) {
+        let target = match self.screen {
+            Screen::Welcome | Screen::Main => return,
+            Screen::Delete | Screen::Review => self.home(),
+            Screen::Setup if self.draft.is_some() => Screen::Review,
+            Screen::Setup => self.home(),
+            Screen::Prepare(_) => Screen::Setup,
+            Screen::Countdown(phase) | Screen::Recording(phase) => {
+                self.capture = None;
+                tray::reload();
+                if phase == Phase::Typing && self.quiet.is_none() {
+                    Screen::Setup
+                } else {
+                    Screen::Prepare(phase)
+                }
+            }
+        };
+        self.go(target, cx);
+    }
+
+    // Keep the old contents in place during the fade-out. Only the new
+    // screen may start a timer or open a microphone after the handoff.
+    fn go(&mut self, target: Screen, cx: &mut Context<Self>) {
+        self.generation += 1;
+        self.preview = None;
+        self.menu = false;
+        self.leaving = true;
+        self.transition_id += 1;
+        if cx.reduce_motion() {
+            self.enter(target, cx);
+            return;
+        }
+        let id = self.transition_id;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FADE_OUT).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.transition_id == id {
+                    this.enter(target, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn enter(&mut self, target: Screen, cx: &mut Context<Self>) {
+        self.screen = target;
+        self.leaving = false;
+        self.transition_id += 1;
+        self.peak = 0.;
+        match target {
+            Screen::Welcome | Screen::Main => {
+                self.quiet = None;
+                self.draft = None;
+                self.inputs.clear();
+            }
+            Screen::Setup => {
+                self.quiet = None;
+                if let Err(e) = self.refresh() {
+                    self.error = Some(e.to_string());
+                }
+            }
+            Screen::Countdown(phase) => self.count_down(phase, cx),
+            Screen::Recording(phase) => {
+                if let Err(e) = self.start_capture(phase, cx) {
+                    self.recording_error(e.to_string(), cx);
+                }
+            }
+            _ => {}
+        }
         cx.notify();
     }
 
-    fn busy(&self) -> bool {
-        self.countdown > 0 || self.capture.is_some() || self.processing
-    }
-
-    fn can_delete(&self) -> bool {
-        self.bank.is_some() && self.draft.is_none() && !self.busy()
-    }
-
-    fn measuring_noise(&self) -> bool {
-        self.capture.is_some() && self.seconds < QUIET_SECS as f32
-    }
-
-    fn count_down(&mut self, cx: &mut Context<Self>) -> Result<()> {
-        if self.busy() {
-            return Ok(());
-        }
-        self.inputs
-            .get(self.selected)
-            .context("마이크를 연결한 뒤 새로 고침을 눌러 주세요.")?;
-        ensure!(
-            tray::suspend(),
-            "트레이가 종료되었습니다. 앱을 다시 실행해 주세요."
-        );
-        self.preview = None;
-        self.generation += 1;
-        self.peak = 0.;
-        self.seconds = 0.;
-        self.countdown = COUNTDOWN_SECS;
+    fn count_down(&mut self, phase: Phase, cx: &mut Context<Self>) {
+        self.remaining = phase.countdown() as usize;
         let generation = self.generation;
+        let fade = if cx.reduce_motion() {
+            Duration::ZERO
+        } else {
+            FADE_OUT
+        };
         cx.spawn(async move |this, cx| {
-            for remaining in (0..COUNTDOWN_SECS).rev() {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let active = this.update(cx, |this, cx| {
-                    // Cancel and retry must invalidate the old delayed start.
-                    if this.generation != generation || this.countdown == 0 {
+            let start = Instant::now();
+            for elapsed in 1..=phase.countdown() {
+                let last = elapsed == phase.countdown();
+                let deadline =
+                    Duration::from_secs(elapsed as u64) - if last { fade } else { Duration::ZERO };
+                cx.background_executor()
+                    .timer(deadline.saturating_sub(start.elapsed()))
+                    .await;
+                let alive = this.update(cx, |this, cx| {
+                    if this.generation != generation {
                         return false;
                     }
-                    this.countdown = remaining;
-                    if remaining == 0
-                        && let Err(error) = this.start_capture(cx)
-                    {
-                        tray::reload();
-                        this.error = Some(error.to_string());
+                    if last {
+                        this.go(Screen::Recording(phase), cx);
+                    } else {
+                        this.remaining = (phase.countdown() - elapsed) as usize;
+                        cx.notify();
                     }
-                    cx.notify();
                     true
                 });
-                if !matches!(active, Ok(true)) {
+                if !matches!(alive, Ok(true)) {
                     break;
                 }
             }
         })
         .detach();
-        Ok(())
     }
 
-    fn start_capture(&mut self, cx: &mut Context<Self>) -> Result<()> {
+    fn start_capture(&mut self, phase: Phase, cx: &mut Context<Self>) -> Result<()> {
+        self.remaining = phase.duration();
         let input = self
             .inputs
             .get(self.selected)
             .context("입력 장치를 확인해 주세요.")?;
-        match Capture::start(input) {
-            Ok(stream) => self.capture = Some(stream),
-            Err(_) => {
-                anyhow::bail!(
-                    "녹음할 수 없습니다. 마이크 연결과 Windows 마이크 권한을 확인해 주세요."
-                );
-            }
-        }
+        self.capture =
+            Some(Capture::start(input, phase).context(
+                "녹음할 수 없습니다. 마이크 연결과 Windows 마이크 권한을 확인해 주세요.",
+            )?);
         let generation = self.generation;
         cx.spawn(async move |this, cx| {
             loop {
@@ -290,20 +380,21 @@ impl Panel {
                         return false;
                     };
                     if capture.failed() {
-                        this.capture = None;
-                        this.peak = 0.;
-                        this.error =
-                            Some("녹음이 중단되었습니다. 마이크 연결을 확인해 주세요.".into());
-                        tray::reload();
-                    } else {
-                        this.peak = capture.peak().max(this.peak * 0.81);
-                        this.seconds = capture.seconds();
-                        if this.seconds >= TAKE_SECS as f32 {
-                            this.act(Action::Finish, cx);
-                        }
+                        this.recording_error(
+                            "녹음이 중단되었습니다. 마이크 연결을 확인해 주세요.".into(),
+                            cx,
+                        );
+                        return false;
                     }
+                    this.peak = capture.peak().max(this.peak * 0.81);
+                    let seconds = capture.remaining();
+                    if seconds == 0 {
+                        this.finish(phase, cx);
+                        return false;
+                    }
+                    this.remaining = seconds;
                     cx.notify();
-                    this.capture.is_some()
+                    true
                 });
                 if !matches!(again, Ok(true)) {
                     break;
@@ -314,33 +405,48 @@ impl Panel {
         Ok(())
     }
 
-    fn finish(&mut self, cx: &mut Context<Self>) {
-        if self.measuring_noise() {
-            return;
-        }
+    fn recording_error(&mut self, message: String, cx: &mut Context<Self>) {
+        self.capture = None;
+        tray::reload();
+        self.error = Some(message);
+        self.go(Screen::Setup, cx);
+    }
+
+    fn finish(&mut self, phase: Phase, cx: &mut Context<Self>) {
         let Some(capture) = self.capture.take() else {
             return;
         };
-        let recording = capture.finish();
-        self.peak = 0.;
-        self.processing = true;
+        let recorded = capture.finish();
+        tray::reload();
+        if phase == Phase::Quiet {
+            self.quiet = Some(recorded);
+            self.go(Screen::Prepare(Phase::Typing), cx);
+            return;
+        }
+        let Some(quiet) = self.quiet.take() else {
+            self.recording_error("묵음부터 다시 녹음해 주세요.".into(), cx);
+            return;
+        };
         let generation = self.generation;
         let work = cx
             .background_executor()
-            .spawn(async move { recording.process() });
+            .spawn(async move { quiet.process(recorded) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
                 }
-                this.processing = false;
-                tray::reload();
                 match result {
-                    Ok(bank) => this.draft = Some(Arc::new(bank)),
-                    Err(e) => this.error = Some(e.to_string()),
+                    Ok(bank) => {
+                        this.draft = Some(Arc::new(bank));
+                        this.go(Screen::Review, cx);
+                    }
+                    Err(e) => {
+                        this.error = Some(e.to_string());
+                        this.go(Screen::Setup, cx);
+                    }
                 }
-                cx.notify();
             });
         })
         .detach();

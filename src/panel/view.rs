@@ -1,7 +1,7 @@
 use super::*;
 use gpui::{
-    Div, FontWeight, MouseButton, MouseMoveEvent, Window, canvas, deferred, div, fill, point,
-    relative, rgb,
+    Animation, AnimationExt, Div, FontWeight, KeyDownEvent, MouseButton, MouseMoveEvent, Window,
+    canvas, deferred, div, fill, point, rgb,
 };
 
 const BG: u32 = 0x141414;
@@ -48,44 +48,71 @@ fn symbol(glyph: &'static str) -> Div {
         .child(glyph)
 }
 
-fn keycap() -> Div {
-    div()
-        .w(px(42.))
-        .h(px(39.))
-        .bg(rgb(0x21998e))
-        .rounded(px(10.))
+fn brand() -> Div {
+    let cap = div()
+        .w(px(80.))
+        .h(px(71.))
+        .bg(rgb(0x258f80))
+        .rounded(px(19.))
         .child(
             row()
                 .w_full()
-                .h(px(33.))
+                .h(px(61.))
                 .justify_center()
-                .rounded(px(9.))
+                .rounded(px(18.))
                 .bg(rgb(MINT))
-                .gap(px(3.))
+                .gap(px(6.))
                 .children(
-                    [8., 16., 23., 14., 8.]
-                        .map(|height| div().bg(rgb(INK)).w(px(3.6)).h(px(height)).rounded_full()),
+                    [14., 29., 43., 26., 14.]
+                        .map(|h| div().w(px(6.)).h(px(h)).rounded_full().bg(rgb(INK))),
                 ),
+        );
+    col().items_center().gap(px(12.)).child(cap).child(
+        bold()
+            .font_family("Segoe UI")
+            .text_size(px(31.))
+            .child("FakeTypingSound"),
+    )
+}
+
+fn footer(saved: bool) -> Div {
+    row()
+        .w_full()
+        .justify_between()
+        .flex_shrink_0()
+        .child(small().text_size(px(12.)).when(saved, |v| {
+            v.child("창을 닫아도 트레이에서 계속 실행됩니다.")
+        }))
+        .child(
+            col()
+                .items_end()
+                .gap(px(1.))
+                .font_family("Segoe UI")
+                .text_size(px(11.5))
+                .text_color(rgb(0xaaaaaa))
+                .child(concat!("v", env!("CARGO_PKG_VERSION")))
+                .child("Made by @tastypanzee"),
         )
 }
 
-impl Panel {
-    fn header() -> Div {
-        row()
-            .gap(px(12.))
-            .flex_shrink_0()
-            .h(px(48.))
-            .child(keycap())
-            .child(
-                bold()
-                    .font_family("Segoe UI")
-                    .text_size(px(23.))
-                    .child("FakeTypingSound"),
-            )
-    }
+fn centered() -> Div {
+    col().items_center().w_full().text_center()
+}
 
+fn heading(text: &'static str) -> Div {
+    bold().text_size(px(23.)).child(text)
+}
+
+fn secondary(text: &'static str) -> Div {
+    div()
+        .text_size(px(16.))
+        .text_color(rgb(0xd0d0d0))
+        .child(text)
+}
+
+impl Panel {
     fn devices(&self, cx: &mut Context<Self>) -> Div {
-        let enabled = !self.busy() && !self.confirming_delete;
+        let enabled = !self.leaving;
         let label = self
             .inputs
             .get(self.selected)
@@ -203,7 +230,15 @@ impl Panel {
                 } else {
                     MINT
                 };
-                div().flex_1().h(px(12.)).rounded(px(2.)).bg(rgb(color))
+                div()
+                    .flex_1()
+                    .h(px(if matches!(self.screen, Screen::Recording(_)) {
+                        20.
+                    } else {
+                        12.
+                    }))
+                    .rounded(px(2.))
+                    .bg(rgb(color))
             })))
     }
 
@@ -212,201 +247,97 @@ impl Panel {
         cx: &mut Context<Self>,
         action: Action,
         label: &'static str,
-        enabled: bool,
-        primary: bool,
+        icon: &'static str,
+        style: ButtonStyle,
     ) -> impl IntoElement + use<> {
-        let (base, selected, text) = match action {
-            Action::Finish | Action::ConfirmDelete => (CORAL, 0xffb2aa, INK),
-            Action::RequestDelete => (BUTTON, 0x493333, CORAL),
-            _ if primary => (MINT, 0x98f7de, INK),
-            _ => (BUTTON, HOVER, TEXT),
+        let (base, hover, text) = match style {
+            ButtonStyle::Primary => (MINT, 0x98f7de, INK),
+            ButtonStyle::Secondary => (BUTTON, HOVER, TEXT),
+            ButtonStyle::Warning => (BUTTON, 0x493333, CORAL),
+            ButtonStyle::Danger => (CORAL, 0xffb2aa, INK),
+        };
+        let tall = matches!(self.screen, Screen::Welcome | Screen::Prepare(_));
+        let enabled = match action {
+            Action::Instructions => !self.inputs.is_empty(),
+            Action::Preview => self.bank.is_some() || self.draft.is_some(),
+            _ => true,
         };
         row()
             .id(label)
-            .justify_center()
-            .gap(px(7.))
-            .h(px(42.))
             .flex_1()
-            .rounded(px(9.))
+            .justify_center()
+            .gap(px(9.))
+            .h(px(if tall {
+                60.
+            } else if self.screen == Screen::Setup {
+                42.
+            } else {
+                50.
+            }))
+            .rounded(px(if tall { 15. } else { 11. }))
             .font_weight(FontWeight::BOLD)
-            .bg(rgb(base))
+            .text_size(px(if tall { 18. } else { 15. }))
             .text_color(rgb(text))
-            .when(action == Action::RequestDelete, |el| {
-                el.child(symbol("\u{e74d}"))
+            .bg(rgb(base))
+            .when(!icon.is_empty(), |el| {
+                el.child(symbol(icon).text_size(px(if tall { 20. } else { 16. })))
             })
-            .when(action == Action::Record, |el| {
-                el.child(dot(10., if primary { INK } else { CORAL }))
-            })
-            .when(action == Action::Finish, |el| {
-                el.child(div().size(px(10.)).rounded(px(2.)).bg(rgb(INK)))
-            })
-            .when(action == Action::Preview, |el| {
-                el.child(symbol(if self.preview.is_none() {
-                    "\u{e768}"
-                } else {
-                    "\u{e71a}"
-                }))
-            })
+            .when(action == Action::Instructions, |el| el.child(dot(10., INK)))
             .child(label)
             .when_else(
                 enabled,
                 |el| {
                     el.cursor_pointer()
-                        .hover(move |s| s.bg(rgb(selected)))
+                        .hover(move |s| s.bg(rgb(hover)))
                         .on_click(cx.listener(move |this, _, _, cx| this.act(action, cx)))
                 },
-                |el| el.opacity(0.45),
+                |el| el.opacity(0.42),
             )
     }
 
-    fn recording(&self, cx: &mut Context<Self>) -> Div {
-        let recording = self.capture.is_some();
-        let quiet = self.measuring_noise();
-        let (elapsed, duration) = if quiet {
-            (self.seconds, QUIET_SECS)
+    fn primary(
+        &self,
+        cx: &mut Context<Self>,
+        action: Action,
+        label: &'static str,
+        icon: &'static str,
+    ) -> Div {
+        row()
+            .w(px(310.))
+            .child(self.button(cx, action, label, icon, ButtonStyle::Primary))
+    }
+
+    fn preview_button(
+        &self,
+        cx: &mut Context<Self>,
+        label: &'static str,
+    ) -> impl IntoElement + use<> {
+        let (label, icon) = if self.preview.is_some() {
+            ("정지", "\u{e71a}")
         } else {
-            ((self.seconds - QUIET_SECS as f32).max(0.), RECORD_SECS)
+            (label, "\u{e768}")
         };
-        let counting = self.countdown > 0;
-        let review = self.draft.is_some() && !self.busy();
-        let has_audio = self.bank.is_some() || review;
-        let count = self
-            .draft
-            .as_ref()
-            .or(self.bank.as_ref())
-            .map_or(0, |b| b.clips.len());
-        let (title, subtitle) = if self.confirming_delete {
-            (
-                "저장한 타건음을 모두 삭제할까요?",
-                format!("타건음 {count}개는 복구할 수 없습니다. 볼륨과 장치 설정은 유지됩니다."),
-            )
-        } else if self.processing {
-            (
-                "배경 소음 제거 중",
-                "묵음 구간과 타건음을 비교하고 있어요.".to_string(),
-            )
-        } else if counting {
-            (
-                "녹음 준비",
-                format!(
-                    "먼저 {QUIET_SECS}초간 주변 소리를 녹음합니다. 말하거나 키를 누르지 마세요."
-                ),
-            )
-        } else if quiet {
-            (
-                "1단계 · 묵음 녹음 중",
-                format!("키를 누르지 말고 조용히 기다려 주세요.   {elapsed:.1} / {duration}초"),
-            )
-        } else if recording {
-            (
-                "2단계 · 지금 키보드를 눌러 주세요",
-                format!("여러 키를 한 번씩 천천히 눌러 주세요.   {elapsed:.1} / {duration}초"),
-            )
-        } else if review {
-            (
-                "새 타건음 확인",
-                format!("배경 소음을 줄인 타건음 {count}개를 미리 듣고 저장하세요."),
-            )
-        } else if has_audio {
-            (
-                "내 타건음",
-                format!("저장된 소리 {count}개를 무작위로 골라 재생합니다."),
-            )
-        } else {
-            (
-                "타건음 녹음",
-                format!(
-                    "{COUNTDOWN_SECS}초 카운트다운 후 묵음 {QUIET_SECS}초, 타건음 {RECORD_SECS}초를 차례로 녹음합니다."
-                ),
-            )
-        };
-        let actions = if self.confirming_delete {
-            // Cancel occupies the original delete button's position on double-click.
-            row()
-                .gap(px(8.))
-                .child(self.button(cx, Action::ConfirmDelete, "전체 삭제", true, true))
-                .child(self.button(cx, Action::Cancel, "취소", true, false))
-        } else if counting {
-            row()
-                .gap(px(8.))
-                .child(
-                    row()
-                        .flex_1()
-                        .justify_center()
-                        .gap(px(6.))
-                        .text_color(rgb(MINT))
-                        .child(
-                            bold()
-                                .font_family("Segoe UI")
-                                .text_size(px(24.))
-                                .child(self.countdown.to_string()),
-                        )
-                        .child(bold().child("초 후 녹음 시작")),
-                )
-                .child(self.button(cx, Action::Cancel, "취소", true, false))
-        } else if quiet || self.processing {
-            let hint = if quiet {
-                "잠시 후 타건 녹음이 시작됩니다"
-            } else {
-                "타건음 분리 중"
-            };
-            row()
-                .gap(px(8.))
-                .child(
-                    small()
-                        .flex_1()
-                        .text_center()
-                        .text_color(rgb(MINT))
-                        .child(hint),
-                )
-                .child(self.button(cx, Action::Cancel, "취소", true, false))
-        } else if recording {
-            row()
-                .gap(px(8.))
-                .child(self.button(cx, Action::Finish, "녹음 완료", true, true))
-                .child(self.button(cx, Action::Cancel, "취소", true, false))
-        } else {
-            row()
-                .gap(px(8.))
-                .when(review, |el| {
-                    el.child(self.button(cx, Action::Apply, "저장", true, true))
-                })
-                .child(self.button(
-                    cx,
-                    Action::Record,
-                    if has_audio {
-                        "다시 녹음"
-                    } else {
-                        "녹음 시작"
-                    },
-                    !self.inputs.is_empty(),
-                    !review,
-                ))
-                .child(self.button(
-                    cx,
-                    Action::Preview,
-                    if self.preview.is_some() {
-                        "정지"
-                    } else {
-                        "미리 듣기"
-                    },
-                    has_audio,
-                    false,
-                ))
-                .when(self.can_delete(), |el| {
-                    el.child(self.button(cx, Action::RequestDelete, "녹음 삭제", true, false))
-                })
-                .when(review, |el| {
-                    el.child(self.button(cx, Action::Cancel, "취소", true, false))
-                })
-        };
+        self.button(cx, Action::Preview, label, icon, ButtonStyle::Secondary)
+    }
+
+    fn setup(&self, cx: &mut Context<Self>) -> Div {
         card()
-            .gap(px(16.))
+            .gap(px(17.))
             .child(
-                col()
-                    .gap(px(5.))
-                    .child(bold().text_size(px(18.)).child(title))
-                    .child(small().child(subtitle)),
+                row()
+                    .gap(px(10.))
+                    .child(
+                        row()
+                            .id("back")
+                            .size(px(28.))
+                            .justify_center()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(HOVER)))
+                            .child(symbol("\u{e72b}"))
+                            .on_click(cx.listener(|this, _, _, cx| this.act(Action::Back, cx))),
+                    )
+                    .child(bold().text_size(px(18.)).child("타건음 녹음")),
             )
             .child(
                 col()
@@ -415,21 +346,175 @@ impl Panel {
                     .child(self.devices(cx)),
             )
             .child(self.meter())
-            .when(recording, |el| {
-                el.child(
-                    div().w_full().h(px(3.)).rounded_full().bg(rgb(LINE)).child(
-                        div()
-                            .w(relative((elapsed / duration as f32).min(1.)))
-                            .h_full()
-                            .rounded_full()
-                            .bg(rgb(if quiet { MINT } else { CORAL })),
+            .child(
+                row()
+                    .gap(px(8.))
+                    .child(self.button(
+                        cx,
+                        Action::Instructions,
+                        "녹음 시작",
+                        "",
+                        ButtonStyle::Primary,
+                    ))
+                    .child(self.preview_button(cx, "미리 듣기")),
+            )
+    }
+
+    fn quiet_intro(&self, cx: &mut Context<Self>) -> Div {
+        centered()
+            .gap(px(36.))
+            .child(
+                centered()
+                    .gap(px(10.))
+                    .child(heading("먼저 아무 소리도 내지 마세요."))
+                    .child(secondary("준비가 되었으면 녹음 시작 버튼을 눌러주세요.")),
+            )
+            .child(
+                centered()
+                    .gap(px(17.))
+                    .child(self.primary(cx, Action::Start(Phase::Quiet), "녹음 시작", "\u{e720}"))
+                    .child(
+                        small()
+                            .text_size(px(12.))
+                            .child("모든 녹음본은 외부로 전송되지 않고 컴퓨터에 저장돼요."),
                     ),
-                )
+            )
+    }
+
+    fn typing_intro(&self, cx: &mut Context<Self>) -> Div {
+        centered()
+            .gap(px(28.))
+            .child(
+                centered()
+                    .gap(px(10.))
+                    .child(heading("이제 키보드 소리를 내주세요."))
+                    .child(secondary(
+                        "타자는 천천히 소리가 겹치지 않도록 한번씩 눌러주세요.",
+                    )),
+            )
+            .child(illustration::keyboard())
+            .child(self.primary(
+                cx,
+                Action::Start(Phase::Typing),
+                "타건음 녹음 시작",
+                "\u{e720}",
+            ))
+    }
+
+    fn recording(&self, phase: Phase) -> Div {
+        centered()
+            .gap(px(26.))
+            .when(phase == Phase::Quiet, |el| {
+                el.child(heading("아무 소리도 내지 마세요."))
             })
-            .child(actions)
-            .when_some(self.error.clone(), |el, msg| {
-                el.child(small().text_color(rgb(CORAL)).child(msg))
-            })
+            .child(
+                bold()
+                    .text_size(px(66.))
+                    .text_color(rgb(MINT))
+                    .child(format!("{}초", self.remaining)),
+            )
+            .child(div().w(px(360.)).child(self.meter()))
+    }
+
+    fn review(&self, cx: &mut Context<Self>) -> Div {
+        centered()
+            .gap(px(32.))
+            .child(heading("타건음 녹음이 완료됐어요."))
+            .child(
+                col()
+                    .w(px(376.))
+                    .gap(px(12.))
+                    .child(row().child(self.preview_button(cx, "녹음본 미리듣기")))
+                    .child(
+                        row()
+                            .gap(px(12.))
+                            .child(self.button(
+                                cx,
+                                Action::Setup,
+                                "다시 녹음하기",
+                                "\u{e72c}",
+                                ButtonStyle::Secondary,
+                            ))
+                            .child(self.button(
+                                cx,
+                                Action::Apply,
+                                "녹음 완료",
+                                "\u{e73e}",
+                                ButtonStyle::Primary,
+                            )),
+                    ),
+            )
+    }
+
+    fn main_screen(&self, cx: &mut Context<Self>) -> Div {
+        centered()
+            .gap(px(20.))
+            .child(brand())
+            .child(
+                row()
+                    .gap(px(12.))
+                    .w_full()
+                    .child(self.button(
+                        cx,
+                        Action::Setup,
+                        "다시 녹음하기",
+                        "\u{e720}",
+                        ButtonStyle::Primary,
+                    ))
+                    .child(self.button(
+                        cx,
+                        Action::RequestDelete,
+                        "녹음본 삭제",
+                        "\u{e74d}",
+                        ButtonStyle::Warning,
+                    )),
+            )
+            .child(
+                card()
+                    .w_full()
+                    .gap(px(17.))
+                    .child(self.switch(
+                        cx,
+                        Action::Playback,
+                        "키를 누를 때 타건음 재생",
+                        self.settings.enabled,
+                    ))
+                    .child(self.volume(cx))
+                    .child(div().h(px(1.)).bg(rgb(LINE)))
+                    .child(self.switch(
+                        cx,
+                        Action::Startup,
+                        "Windows 로그인 시 자동 실행",
+                        self.startup,
+                    )),
+            )
+    }
+
+    fn delete(&self, cx: &mut Context<Self>) -> Div {
+        let count = self.bank.as_ref().map_or(0, |b| b.clips.len());
+        centered()
+            .gap(px(28.))
+            .child(
+                centered()
+                    .gap(px(12.))
+                    .child(heading("저장한 타건음을 모두 삭제할까요?"))
+                    .child(small().child(format!(
+                        "타건음 {count}개는 복구할 수 없습니다. 볼륨과 장치 설정은 유지됩니다."
+                    ))),
+            )
+            .child(
+                row()
+                    .gap(px(12.))
+                    .w(px(372.))
+                    .child(self.button(
+                        cx,
+                        Action::ConfirmDelete,
+                        "전체 삭제",
+                        "",
+                        ButtonStyle::Danger,
+                    ))
+                    .child(self.button(cx, Action::Back, "취소", "", ButtonStyle::Secondary)),
+            )
     }
 
     fn switch(
@@ -439,23 +524,29 @@ impl Panel {
         label: &'static str,
         checked: bool,
     ) -> impl IntoElement + use<> {
+        let large = action == Action::Playback;
+        let diameter = if large { 26. } else { 18. };
         row()
             .id(label)
             .justify_between()
-            .h(px(30.))
+            .h(px(if large { 40. } else { 30. }))
             .cursor_pointer()
             .hover(|s| s.text_color(rgb(MINT)))
             .on_click(cx.listener(move |this, _, _, cx| this.act(action, cx)))
-            .child(bold().child(label))
+            .child(
+                bold()
+                    .text_size(px(if large { 19. } else { 14. }))
+                    .child(label),
+            )
             .child(
                 row()
-                    .w(px(42.))
-                    .h(px(24.))
-                    .p(px(3.))
+                    .w(px(if large { 60. } else { 42. }))
+                    .h(px(diameter + 8.))
+                    .p(px(4.))
                     .rounded_full()
                     .bg(rgb(if checked { MINT } else { 0x606060 }))
                     .when(checked, |el| el.justify_end())
-                    .child(dot(18., if checked { INK } else { TEXT })),
+                    .child(dot(diameter, if checked { INK } else { TEXT })),
             )
     }
 
@@ -494,7 +585,26 @@ impl Panel {
         .h(px(24.));
         row()
             .gap(px(12.))
-            .child(small().child("재생 볼륨"))
+            .child(
+                row()
+                    .id("listen")
+                    .gap(px(7.))
+                    .cursor_pointer()
+                    .text_color(rgb(SOFT))
+                    .hover(|s| s.text_color(rgb(MINT)))
+                    .child(symbol(if self.preview.is_some() {
+                        "\u{e71a}"
+                    } else {
+                        "\u{e768}"
+                    }))
+                    .child(div().text_size(px(13.)).child(if self.preview.is_some() {
+                        "정지"
+                    } else {
+                        "미리 듣기"
+                    }))
+                    .on_click(cx.listener(|this, _, _, cx| this.act(Action::Preview, cx))),
+            )
+            .child(small().child("볼륨"))
             .child(div().flex_1().cursor_pointer().child(track).on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, e: &gpui::MouseDownEvent, _, cx| {
@@ -513,22 +623,72 @@ impl Panel {
     }
 }
 
+enum ButtonStyle {
+    Primary,
+    Secondary,
+    Warning,
+    Danger,
+}
+
 impl Render for Panel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let playback = self.switch(
-            cx,
-            Action::Playback,
-            "키를 누를 때 타건음 재생",
-            self.settings.enabled,
-        );
-        let startup = self.switch(
-            cx,
-            Action::Startup,
-            "Windows 로그인 시 자동 실행",
-            self.startup,
-        );
+        let page = match self.screen {
+            Screen::Welcome => centered().gap(px(42.)).child(brand()).child(self.primary(
+                cx,
+                Action::Setup,
+                "타건음 녹음하기",
+                "\u{e720}",
+            )),
+            Screen::Setup => self.setup(cx),
+            Screen::Prepare(Phase::Quiet) => self.quiet_intro(cx),
+            Screen::Prepare(Phase::Typing) => self.typing_intro(cx),
+            Screen::Countdown(phase) => {
+                centered().child(illustration::countdown(phase.countdown(), self.remaining))
+            }
+            Screen::Recording(phase) => self.recording(phase),
+            Screen::Review => self.review(cx),
+            Screen::Main => self.main_screen(cx),
+            Screen::Delete => self.delete(cx),
+        };
+
+        let home = matches!(self.screen, Screen::Welcome | Screen::Main);
+        let leaving = self.leaving;
+        let contents = col()
+            .min_h_full()
+            .w_full()
+            .px(px(26.))
+            .py(px(22.))
+            .gap(px(12.))
+            .child(
+                col()
+                    .items_center()
+                    .justify_center()
+                    .flex_grow(1.)
+                    .flex_shrink_0()
+                    .gap(px(14.))
+                    .child(div().w_full().max_w(px(500.)).child(page))
+                    .when_some(self.error.clone(), |el, e| {
+                        el.child(small().text_center().text_color(rgb(CORAL)).child(e))
+                    }),
+            )
+            .when(home, |el| el.child(footer(self.screen == Screen::Main)))
+            .with_animation(
+                ("fade", self.transition_id),
+                Animation::new(if leaving { FADE_OUT } else { FADE_IN }),
+                move |el, t| {
+                    let f = t * t * (3. - 2. * t);
+                    el.opacity(if leaving { 1. - f } else { f })
+                },
+            );
+
         col()
             .id("panel")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                if e.keystroke.key == "escape" {
+                    this.act(Action::Back, cx);
+                }
+            }))
             .size_full()
             .overflow_y_scroll()
             .bg(rgb(BG))
@@ -552,40 +712,6 @@ impl Render for Panel {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.end_drag(cx)),
             )
-            .child(
-                col()
-                    .flex_shrink_0()
-                    .min_h_full()
-                    .p(px(24.))
-                    .gap(px(16.))
-                    .w_full()
-                    .child(Self::header())
-                    .child(self.recording(cx))
-                    .child(
-                        card()
-                            .gap(px(14.))
-                            .child(playback)
-                            .child(self.volume(cx))
-                            .child(div().h(px(1.)).bg(rgb(LINE)))
-                            .child(startup),
-                    )
-                    .child(
-                        row()
-                            .mt_auto()
-                            .justify_between()
-                            .child(
-                                small()
-                                    .text_size(px(12.))
-                                    .child("창을 닫아도 트레이에서 계속 실행됩니다."),
-                            )
-                            .child(
-                                div()
-                                    .font_family("Segoe UI")
-                                    .text_size(px(11.))
-                                    .text_color(rgb(0xa0a0a0))
-                                    .child("Made by @tastypanzee"),
-                            ),
-                    ),
-            )
+            .child(contents)
     }
 }
