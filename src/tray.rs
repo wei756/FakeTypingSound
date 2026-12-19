@@ -325,15 +325,16 @@ impl Resident {
         });
     }
 
-    fn strike(&mut self) {
-        if !self.listening {
-            return;
-        }
-        // The visible keycap shares the randomized sound timing.
+    fn on_press(&mut self) {
+        self.timing.push(Instant::now());
+        // Only audio waits for the randomized deadline.
         if !self.panel_hwnd.is_null() && unsafe { IsIconic(self.panel_hwnd) } == 0 {
             unsafe { PostMessageW(self.panel_hwnd, FLASH_KEYCAP, 0, 0) };
         }
-        if self.volume == 0 || self.retry.is_some_and(|t| t > Instant::now()) {
+    }
+
+    fn play_due_strike(&mut self) {
+        if !self.listening || self.volume == 0 || self.retry.is_some_and(|t| t > Instant::now()) {
             return;
         }
         if self.player.as_ref().is_none_or(Player::failed) {
@@ -385,7 +386,7 @@ impl Resident {
                 match msg.message {
                     WM_INPUT => {
                         if self.listening && pressed(msg.lParam) {
-                            self.timing.push(Instant::now());
+                            self.on_press();
                         }
                         unsafe {
                             DefWindowProcW(msg.hwnd, msg.message, msg.wParam, msg.lParam);
@@ -457,7 +458,7 @@ impl Resident {
             }
             // Apply pending mute/reload messages before playing a due strike.
             if self.timing.pop_due(Instant::now()) {
-                self.strike();
+                self.play_due_strike();
             }
         }
     }
