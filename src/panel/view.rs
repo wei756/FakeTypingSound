@@ -4,15 +4,15 @@ use gpui::{
     relative, rgb,
 };
 
-const BG: u32 = 0x0f141d;
-const CARD: u32 = 0x19212d;
-const LINE: u32 = 0x2e3a49;
-const BUTTON: u32 = 0x293545;
-const HOVER: u32 = 0x354456;
-const TEXT: u32 = 0xf0f5fa;
-const SOFT: u32 = 0xabb9cb;
+const BG: u32 = 0x141414;
+const CARD: u32 = 0x222222;
+const LINE: u32 = 0x393939;
+const BUTTON: u32 = 0x373737;
+const HOVER: u32 = 0x484848;
+const TEXT: u32 = 0xf5f5f5;
+const SOFT: u32 = 0xbababa;
 const MINT: u32 = 0x68efcd;
-const INK: u32 = 0x0e2630;
+const INK: u32 = 0x161616;
 const CORAL: u32 = 0xff9388;
 
 fn row() -> Div {
@@ -26,8 +26,6 @@ fn card() -> Div {
         .flex_shrink_0()
         .bg(rgb(CARD))
         .rounded(px(16.))
-        .border_1()
-        .border_color(rgb(LINE))
         .p(px(20.))
 }
 fn bold() -> Div {
@@ -72,48 +70,22 @@ fn keycap() -> Div {
 }
 
 impl Panel {
-    fn header(&self) -> Div {
-        let (status, color, bg) = if self.capture.is_some() {
-            ("녹음 중", CORAL, 0x3c282a)
-        } else if self.draft.is_some() {
-            ("저장 대기", MINT, 0x153832)
-        } else if self.bank.is_none() {
-            ("녹음 대기", SOFT, CARD)
-        } else if self.settings.volume == 0 {
-            ("음소거", SOFT, CARD)
-        } else if self.settings.enabled {
-            ("재생 켜짐", MINT, 0x153832)
-        } else {
-            ("재생 꺼짐", SOFT, CARD)
-        };
+    fn header() -> Div {
         row()
-            .justify_between()
+            .gap(px(12.))
             .flex_shrink_0()
             .h(px(48.))
+            .child(keycap())
             .child(
-                row().gap(px(12.)).child(keycap()).child(
-                    bold()
-                        .font_family("Segoe UI")
-                        .text_size(px(23.))
-                        .child("FakeTypingSound"),
-                ),
-            )
-            .child(
-                row()
-                    .gap(px(7.))
-                    .rounded_full()
-                    .px(px(12.))
-                    .py(px(6.))
-                    .bg(rgb(bg))
-                    .text_size(px(12.))
-                    .text_color(rgb(color))
-                    .child(dot(7., color))
-                    .child(status),
+                bold()
+                    .font_family("Segoe UI")
+                    .text_size(px(23.))
+                    .child("FakeTypingSound"),
             )
     }
 
     fn devices(&self, cx: &mut Context<Self>) -> Div {
-        let enabled = self.capture.is_none();
+        let enabled = !self.busy();
         let label = self
             .inputs
             .get(self.selected)
@@ -126,15 +98,13 @@ impl Panel {
             .gap(px(10.))
             .px(px(12.))
             .rounded(px(8.))
-            .border_1()
-            .border_color(rgb(if self.menu { MINT } else { LINE }))
             .bg(rgb(BG))
             .child(symbol("\u{e720}").text_color(rgb(SOFT)))
             .child(div().flex_1().truncate().child(label))
             .child(symbol("\u{e70d}").text_size(px(12.)))
             .when(enabled && !self.inputs.is_empty(), |el| {
                 el.cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x131b26)))
+                    .hover(|s| s.bg(rgb(0x191919)))
                     .when(!self.menu, |el| {
                         el.on_click(cx.listener(|this, _, _, cx| this.act(Action::Devices, cx)))
                     })
@@ -163,9 +133,7 @@ impl Panel {
                     .max_h(px(168.))
                     .overflow_y_scroll()
                     .p(px(4.))
-                    .bg(rgb(0x212c3b))
-                    .border_1()
-                    .border_color(rgb(HOVER))
+                    .bg(rgb(0x303030))
                     .rounded(px(9.))
                     .shadow_lg()
                     .occlude()
@@ -227,7 +195,7 @@ impl Panel {
             )
             .child(row().gap(px(3.)).children((0..44).map(|i| {
                 let color = if i as f32 >= level * 44. {
-                    0x344253
+                    0x404040
                 } else if i >= 41 {
                     CORAL
                 } else if i >= 35 {
@@ -302,14 +270,20 @@ impl Panel {
 
     fn recording(&self, cx: &mut Context<Self>) -> Div {
         let recording = self.capture.is_some();
-        let review = self.draft.is_some() && !recording;
+        let counting = self.countdown > 0;
+        let review = self.draft.is_some() && !self.busy();
         let has_audio = self.bank.is_some() || review;
         let count = self
             .draft
             .as_ref()
             .or(self.bank.as_ref())
             .map_or(0, |b| b.clips.len());
-        let (title, subtitle) = if recording {
+        let (title, subtitle) = if counting {
+            (
+                "녹음 준비",
+                "카운트다운이 끝나면 키를 하나씩 천천히 눌러 주세요.".to_owned(),
+            )
+        } else if recording {
             (
                 "지금 키보드를 눌러 주세요",
                 format!(
@@ -331,11 +305,29 @@ impl Panel {
             (
                 "타건음 녹음",
                 format!(
-                    "녹음 시작을 누르고 {RECORD_SECS}초 동안 여러 키를 하나씩 천천히 눌러 주세요."
+                    "{COUNTDOWN_SECS}초 카운트다운 후 {RECORD_SECS}초 동안 여러 키를 하나씩 천천히 눌러 주세요."
                 ),
             )
         };
-        let actions = if recording {
+        let actions = if counting {
+            row()
+                .gap(px(8.))
+                .child(
+                    row()
+                        .flex_1()
+                        .justify_center()
+                        .gap(px(6.))
+                        .text_color(rgb(MINT))
+                        .child(
+                            bold()
+                                .font_family("Segoe UI")
+                                .text_size(px(24.))
+                                .child(self.countdown.to_string()),
+                        )
+                        .child(bold().child("초 후 녹음 시작")),
+                )
+                .child(self.button(cx, Action::Cancel, "취소", true, false))
+        } else if recording {
             row()
                 .gap(px(8.))
                 .child(self.button(cx, Action::Finish, "녹음 완료", true, true))
@@ -377,18 +369,7 @@ impl Panel {
             .child(
                 col()
                     .gap(px(5.))
-                    .child(
-                        row()
-                            .justify_between()
-                            .child(bold().text_size(px(18.)).child(title))
-                            .child(
-                                bold()
-                                    .font_family("Segoe UI")
-                                    .text_size(px(12.))
-                                    .text_color(rgb(MINT))
-                                    .child("MONO"),
-                            ),
-                    )
+                    .child(bold().text_size(px(18.)).child(title))
                     .child(small().child(subtitle)),
             )
             .child(
@@ -436,7 +417,7 @@ impl Panel {
                     .h(px(24.))
                     .p(px(3.))
                     .rounded_full()
-                    .bg(rgb(if checked { MINT } else { 0x455469 }))
+                    .bg(rgb(if checked { MINT } else { 0x606060 }))
                     .when(checked, |el| el.justify_end())
                     .child(dot(18., if checked { INK } else { TEXT })),
             )
@@ -452,7 +433,7 @@ impl Panel {
                 let y = bounds.origin.y + px(12.);
                 let full = bounds.size.width - px(16.);
                 let width = full * value;
-                for (len, color) in [(full, 0x394759), (width, MINT)] {
+                for (len, color) in [(full, 0x505050), (width, MINT)] {
                     win.paint_quad(
                         fill(
                             Bounds::new(point(start, y - px(2.5)), size(len, px(5.))),
@@ -538,10 +519,11 @@ impl Render for Panel {
             .child(
                 col()
                     .flex_shrink_0()
+                    .min_h_full()
                     .p(px(24.))
                     .gap(px(16.))
                     .w_full()
-                    .child(self.header())
+                    .child(Self::header())
                     .child(self.recording(cx))
                     .child(
                         card()
@@ -552,9 +534,21 @@ impl Render for Panel {
                             .child(startup),
                     )
                     .child(
-                        small()
-                            .text_center()
-                            .child("창을 닫아도 작업 표시줄의 트레이에서 계속 실행됩니다."),
+                        row()
+                            .mt_auto()
+                            .justify_between()
+                            .child(
+                                small()
+                                    .text_size(px(12.))
+                                    .child("창을 닫아도 트레이에서 계속 실행됩니다."),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Segoe UI")
+                                    .text_size(px(11.))
+                                    .text_color(rgb(0xa0a0a0))
+                                    .child("Made by @tastypanzee"),
+                            ),
                     ),
             )
     }

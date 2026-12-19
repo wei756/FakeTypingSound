@@ -14,6 +14,8 @@ use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 
 mod view;
 
+const COUNTDOWN_SECS: u8 = 3;
+
 pub fn run() {
     gpui_platform::application().run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(552.), px(655.)), cx);
@@ -60,6 +62,7 @@ struct Panel {
     startup: bool,
     bank: Option<Arc<Bank>>,
     draft: Option<Arc<Bank>>,
+    countdown: u8,
     capture: Option<Capture>,
     peak: f32,
     seconds: f32,
@@ -91,6 +94,7 @@ impl Panel {
             startup: startup::enabled().unwrap_or(false),
             bank,
             draft: None,
+            countdown: 0,
             capture: None,
             seconds: 0.,
             peak: 0.,
@@ -128,13 +132,16 @@ impl Panel {
                 self.settings.input = self.inputs[i].id.clone();
                 self.settings.save()?;
             }
-            Action::Record => self.start(cx)?,
+            Action::Record => self.count_down(cx)?,
             Action::Finish => self.finish()?,
             Action::Cancel => {
                 self.generation += 1;
+                if !self.busy() {
+                    self.draft = None;
+                }
+                self.countdown = 0;
                 self.capture = None;
                 self.preview = None;
-                self.draft = None;
                 self.seconds = 0.;
                 self.peak = 0.;
                 tray::reload();
@@ -155,7 +162,7 @@ impl Panel {
                 next.enabled = !next.enabled;
                 next.save()?;
                 self.settings = next;
-                if self.capture.is_none() {
+                if !self.busy() {
                     tray::reload();
                 }
             }
@@ -173,23 +180,62 @@ impl Panel {
         cx.notify();
     }
 
-    fn start(&mut self, cx: &mut Context<Self>) -> Result<()> {
-        let input = self
-            .inputs
+    fn busy(&self) -> bool {
+        self.countdown > 0 || self.capture.is_some()
+    }
+
+    fn count_down(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        if self.busy() {
+            return Ok(());
+        }
+        self.inputs
             .get(self.selected)
             .context("마이크를 연결한 뒤 새로 고침을 눌러 주세요.")?;
-        self.preview = None;
-        self.generation += 1;
-        self.peak = 0.;
-        self.seconds = 0.;
         ensure!(
             tray::suspend(),
             "트레이가 종료되었습니다. 앱을 다시 실행해 주세요."
         );
+        self.preview = None;
+        self.generation += 1;
+        self.peak = 0.;
+        self.seconds = 0.;
+        self.countdown = COUNTDOWN_SECS;
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            for remaining in (0..COUNTDOWN_SECS).rev() {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let active = this.update(cx, |this, cx| {
+                    // Cancel and retry must invalidate the old delayed start.
+                    if this.generation != generation || this.countdown == 0 {
+                        return false;
+                    }
+                    this.countdown = remaining;
+                    if remaining == 0
+                        && let Err(error) = this.start_capture(cx)
+                    {
+                        tray::reload();
+                        this.error = Some(error.to_string());
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(active, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Ok(())
+    }
+
+    fn start_capture(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        let input = self
+            .inputs
+            .get(self.selected)
+            .context("입력 장치를 확인해 주세요.")?;
         match Capture::start(input) {
             Ok(stream) => self.capture = Some(stream),
             Err(_) => {
-                tray::reload();
                 anyhow::bail!(
                     "녹음할 수 없습니다. 마이크 연결과 Windows 마이크 권한을 확인해 주세요."
                 );
