@@ -1,5 +1,5 @@
 use crate::{
-    audio::{self, Capture, Input, Phase, Player, Recording},
+    audio::{self, Capture, Input, Monitor, Phase, Player, Recording},
     sound::Bank,
     startup,
     storage::{self, Preferences},
@@ -71,6 +71,7 @@ enum Action {
     Devices,
     Refresh,
     Select(usize),
+    Monitor,
     Instructions,
     Start(Phase),
     Back,
@@ -97,6 +98,7 @@ struct Panel {
     quiet: Option<Recording>,
     remaining: usize,
     capture: Option<Capture>,
+    monitor: Option<Monitor>,
     peak: f32,
     preview: Option<Player>,
     generation: u64,
@@ -138,6 +140,7 @@ impl Panel {
             quiet: None,
             remaining: 0,
             capture: None,
+            monitor: None,
             peak: 0.,
             preview: None,
             generation: 0,
@@ -188,12 +191,17 @@ impl Panel {
         match action {
             Action::Setup => self.go(Screen::Setup, cx),
             Action::Devices => self.menu = !self.menu,
-            Action::Refresh => self.refresh()?,
+            Action::Refresh => {
+                self.stop_monitor();
+                self.refresh()?;
+            }
             Action::Select(i) => {
+                self.stop_monitor();
                 self.selected = i;
                 self.settings.input = self.inputs[i].id.clone();
                 self.settings.save()?;
             }
+            Action::Monitor => self.toggle_monitor(cx)?,
             Action::Instructions => self.go(Screen::Prepare(Phase::Quiet), cx),
             Action::Start(phase) => {
                 ensure!(
@@ -270,6 +278,7 @@ impl Panel {
     // screen may start a timer or open a microphone after the handoff.
     fn go(&mut self, target: Screen, cx: &mut Context<Self>) {
         self.generation += 1;
+        self.stop_monitor();
         self.preview = None;
         self.menu = false;
         self.leaving = true;
@@ -360,6 +369,33 @@ impl Panel {
         .detach();
     }
 
+    fn stop_monitor(&mut self) {
+        if self.monitor.take().is_some() {
+            self.peak = 0.;
+            tray::reload();
+        }
+    }
+
+    fn toggle_monitor(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        if self.monitor.is_some() {
+            self.stop_monitor();
+            return Ok(());
+        }
+        let input = self
+            .inputs
+            .get(self.selected)
+            .context("입력 장치를 확인해 주세요.")?;
+        ensure!(
+            tray::suspend_for_monitor(),
+            "트레이가 종료되었습니다. 앱을 다시 실행해 주세요."
+        );
+        let monitor = Monitor::start(input).inspect_err(|_| tray::reload())?;
+        self.remaining = monitor.remaining();
+        self.monitor = Some(monitor);
+        self.watch_input(cx);
+        Ok(())
+    }
+
     fn start_capture(&mut self, phase: Phase, cx: &mut Context<Self>) -> Result<()> {
         self.remaining = phase.duration();
         let input = self
@@ -370,6 +406,12 @@ impl Panel {
             Some(Capture::start(input, phase).context(
                 "녹음할 수 없습니다. 마이크 연결과 Windows 마이크 권한을 확인해 주세요.",
             )?);
+        self.watch_input(cx);
+        Ok(())
+    }
+
+    fn watch_input(&mut self, cx: &mut Context<Self>) {
+        self.generation += 1;
         let generation = self.generation;
         cx.spawn(async move |this, cx| {
             loop {
@@ -377,28 +419,7 @@ impl Panel {
                     .timer(Duration::from_millis(40))
                     .await;
                 let again = this.update(cx, |this, cx| {
-                    if this.generation != generation {
-                        return false;
-                    }
-                    let Some(capture) = &this.capture else {
-                        return false;
-                    };
-                    if capture.failed() {
-                        this.recording_error(
-                            "녹음이 중단되었습니다. 마이크 연결을 확인해 주세요.".into(),
-                            cx,
-                        );
-                        return false;
-                    }
-                    this.peak = capture.peak().max(this.peak * 0.81);
-                    let seconds = capture.remaining();
-                    if seconds == 0 {
-                        this.finish(phase, cx);
-                        return false;
-                    }
-                    this.remaining = seconds;
-                    cx.notify();
-                    true
+                    this.generation == generation && this.update_input(cx)
                 });
                 if !matches!(again, Ok(true)) {
                     break;
@@ -406,7 +427,51 @@ impl Panel {
             }
         })
         .detach();
-        Ok(())
+    }
+
+    fn update_input(&mut self, cx: &mut Context<Self>) -> bool {
+        match self.screen {
+            Screen::Setup => {
+                let Some(monitor) = &self.monitor else {
+                    return false;
+                };
+                self.remaining = monitor.remaining();
+                self.peak = monitor.peak().max(self.peak * 0.81);
+                if monitor.failed() || self.remaining == 0 {
+                    if monitor.failed() {
+                        self.error = Some(
+                            "미리 듣기가 중단되었습니다. 마이크와 출력 장치를 확인해 주세요."
+                                .into(),
+                        );
+                    }
+                    self.stop_monitor();
+                    cx.notify();
+                    return false;
+                }
+            }
+            Screen::Recording(phase) => {
+                let Some(capture) = &self.capture else {
+                    return false;
+                };
+                if capture.failed() {
+                    self.recording_error(
+                        "녹음이 중단되었습니다. 마이크 연결을 확인해 주세요.".into(),
+                        cx,
+                    );
+                    return false;
+                }
+                self.peak = capture.peak().max(self.peak * 0.81);
+                let seconds = capture.remaining();
+                if seconds == 0 {
+                    self.finish(phase, cx);
+                    return false;
+                }
+                self.remaining = seconds;
+            }
+            _ => return false,
+        }
+        cx.notify();
+        true
     }
 
     fn recording_error(&mut self, message: String, cx: &mut Context<Self>) {

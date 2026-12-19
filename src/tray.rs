@@ -52,6 +52,9 @@ pub fn reload() {
 pub fn suspend() -> bool {
     send(MUTE, 0)
 }
+pub fn suspend_for_monitor() -> bool {
+    send(MUTE, 1)
+}
 pub fn set_volume(volume: u8) {
     send(VOLUME, volume as usize);
 }
@@ -344,7 +347,11 @@ impl Resident {
                     MUTE => {
                         if self.panel.is_some() {
                             self.mute()?;
-                            self.status("녹음 중");
+                            self.status(if msg.wParam == 1 {
+                                "입력 미리 듣기 중"
+                            } else {
+                                "녹음 중"
+                            });
                         }
                     }
                     RELOAD => {

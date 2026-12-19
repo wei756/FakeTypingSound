@@ -15,6 +15,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod monitor;
+pub use monitor::Monitor;
+
 const QUIET_SECS: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +86,83 @@ fn watch_errors(flag: Arc<AtomicBool>) -> impl FnMut(cpal::Error) + Send + 'stat
     }
 }
 
+fn mono_frames<T: SizedSample>(input: &[T], channels: usize) -> impl Iterator<Item = f32> + '_
+where
+    f32: FromSample<T>,
+{
+    input.chunks_exact(channels).map(move |frame| {
+        let mono = frame.iter().map(|s| s.to_sample::<f32>()).sum::<f32>() / channels as f32;
+        if mono.is_finite() {
+            mono.clamp(-1., 1.)
+        } else {
+            0.
+        }
+    })
+}
+
+impl Input {
+    fn format(&self) -> Result<cpal::SupportedStreamConfig> {
+        let format = self.device.default_input_config()?;
+        ensure!(
+            format.channels() > 0 && (8000..=192000).contains(&format.sample_rate()),
+            "지원하지 않는 마이크 형식입니다."
+        );
+        Ok(format)
+    }
+
+    fn stream(
+        &self,
+        format: &cpal::SupportedStreamConfig,
+        failed: &Arc<AtomicBool>,
+        mut receive: impl FnMut(&mut dyn Iterator<Item = f32>) + Send + 'static,
+    ) -> Result<Stream> {
+        let config = format.config();
+        let channels = config.channels as usize;
+        let errors = watch_errors(failed.clone());
+        macro_rules! stream {
+            ($ty:ty) => {
+                self.device.build_input_stream(
+                    config,
+                    move |s: &[$ty], _| receive(&mut mono_frames(s, channels)),
+                    errors,
+                    None,
+                )?
+            };
+        }
+        Ok(match format.sample_format() {
+            SampleFormat::F32 => stream!(f32),
+            SampleFormat::I16 => stream!(i16),
+            SampleFormat::I24 => stream!(cpal::I24),
+            SampleFormat::I32 => stream!(i32),
+            SampleFormat::U16 => stream!(u16),
+            SampleFormat::F64 => stream!(f64),
+            _ => bail!("지원하지 않는 마이크 형식입니다."),
+        })
+    }
+}
+
+fn mono_output(
+    rate: u32,
+    failed: &Arc<AtomicBool>,
+    mut render: impl FnMut(&mut [f32]) + Send + 'static,
+) -> Result<Stream> {
+    let device = cpal::default_host()
+        .default_output_device()
+        .context("기본 출력 장치가 없습니다.")?;
+    // WASAPI shared mode routes one mono channel to the speaker layout.
+    let config = StreamConfig {
+        channels: 1,
+        sample_rate: rate,
+        buffer_size: BufferSize::Default,
+    };
+    Ok(device.build_output_stream(
+        config,
+        move |dst: &mut [f32], _| render(dst),
+        watch_errors(failed.clone()),
+        None,
+    )?)
+}
+
 #[derive(Default)]
 struct Take {
     samples: Mutex<Vec<f32>>,
@@ -91,22 +171,13 @@ struct Take {
 }
 
 impl Take {
-    fn append<T: SizedSample>(&self, input: &[T], channels: usize, limit: usize)
-    where
-        f32: FromSample<T>,
-    {
+    fn append(&self, input: impl Iterator<Item = f32>, limit: usize) {
         // The UI reads only the atomics until the stream has stopped.
         let Ok(mut samples) = self.samples.lock() else {
             return;
         };
         let mut peak = 0.0_f32;
-        for frame in input.chunks_exact(channels).take(limit - samples.len()) {
-            let mono = frame.iter().map(|s| s.to_sample::<f32>()).sum::<f32>() / channels as f32;
-            let mono = if mono.is_finite() {
-                mono.clamp(-1., 1.)
-            } else {
-                0.
-            };
+        for mono in input.take(limit - samples.len()) {
             peak = peak.max(mono.abs());
             samples.push(mono);
         }
@@ -153,15 +224,8 @@ impl Recording {
 
 impl Capture {
     pub fn start(input: &Input, phase: Phase) -> Result<Self> {
-        let device = &input.device;
-        let format = device.default_input_config()?;
-        let config = format.config();
-        let channels = config.channels as usize;
-        let rate = config.sample_rate;
-        ensure!(
-            channels > 0 && (8000..=192000).contains(&rate),
-            "지원하지 않는 마이크 형식입니다."
-        );
+        let format = input.format()?;
+        let rate = format.sample_rate();
         let limit = rate as usize * phase.duration();
         let take = Arc::new(Take {
             samples: Mutex::new(Vec::with_capacity(limit)),
@@ -169,26 +233,7 @@ impl Capture {
         });
         let data = take.clone();
         let failed = Arc::new(AtomicBool::new(false));
-        let errors = watch_errors(failed.clone());
-        macro_rules! stream {
-            ($ty:ty) => {
-                device.build_input_stream(
-                    config,
-                    move |s: &[$ty], _| data.append(s, channels, limit),
-                    errors,
-                    None,
-                )?
-            };
-        }
-        let stream = match format.sample_format() {
-            SampleFormat::F32 => stream!(f32),
-            SampleFormat::I16 => stream!(i16),
-            SampleFormat::I24 => stream!(cpal::I24),
-            SampleFormat::I32 => stream!(i32),
-            SampleFormat::U16 => stream!(u16),
-            SampleFormat::F64 => stream!(f64),
-            _ => bail!("지원하지 않는 마이크 형식입니다."),
-        };
+        let stream = input.stream(&format, &failed, move |frames| data.append(frames, limit))?;
         stream.play()?;
         Ok(Self {
             stream,
@@ -239,31 +284,18 @@ pub struct Player {
 
 impl Player {
     pub fn open(bank: Arc<Bank>, volume: u8) -> Result<Self> {
-        let device = cpal::default_host()
-            .default_output_device()
-            .context("기본 출력 장치가 없습니다.")?;
-        // WASAPI shared mode routes one mono channel to the speaker layout.
-        let config = StreamConfig {
-            channels: 1,
-            sample_rate: bank.rate,
-            buffer_size: BufferSize::Default,
-        };
         let control = Arc::new(Control::default());
         control.volume.store(volume, Relaxed);
         let events = control.clone();
         let failed = Arc::new(AtomicBool::new(false));
+        let rate = bank.rate;
         let mut mixer = Mixer::new(bank, volume);
-        let stream = device.build_output_stream(
-            config,
-            move |dst: &mut [f32], _| {
-                for _ in 0..events.pending.swap(0, Relaxed) {
-                    mixer.strike();
-                }
-                mixer.render(dst, events.volume.load(Relaxed));
-            },
-            watch_errors(failed.clone()),
-            None,
-        )?;
+        let stream = mono_output(rate, &failed, move |dst| {
+            for _ in 0..events.pending.swap(0, Relaxed) {
+                mixer.strike();
+            }
+            mixer.render(dst, events.volume.load(Relaxed));
+        })?;
         Ok(Self {
             stream,
             control,
@@ -359,7 +391,7 @@ mod tests {
             data.extend([tone + noise, 0.5 * tone + noise]);
         }
         for chunk in data.chunks(960) {
-            take.append(chunk, 2, rate * TAKE_SECS);
+            take.append(mono_frames(chunk, 2), rate * TAKE_SECS);
         }
         let bank = process_fixture(take.samples.into_inner().unwrap(), rate).unwrap();
         // The first attack is in the short noise baseline interval.
@@ -425,7 +457,7 @@ mod tests {
     #[test]
     fn capture_downmix_meter_and_cap() {
         let take = Take::default();
-        take.append(&[0.2f32, 0.6, 0.3, -0.3, 1., 1.], 2, 2);
+        take.append(mono_frames(&[0.2f32, 0.6, 0.3, -0.3, 1., 1.], 2), 2);
         assert_eq!(*take.samples.lock().unwrap(), vec![0.4, 0.]);
         assert_eq!(f32::from_bits(take.peak.load(Relaxed)), 0.4);
         assert_eq!(take.frames.load(Relaxed), 2);

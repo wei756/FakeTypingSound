@@ -258,7 +258,7 @@ impl Panel {
         };
         let tall = matches!(self.screen, Screen::Welcome | Screen::Prepare(_));
         let enabled = match action {
-            Action::Instructions => !self.inputs.is_empty(),
+            Action::Instructions | Action::Monitor => !self.inputs.is_empty(),
             Action::Preview => self.bank.is_some() || self.draft.is_some(),
             _ => true,
         };
@@ -284,6 +284,9 @@ impl Panel {
             })
             .when(action == Action::Instructions, |el| el.child(dot(10., INK)))
             .child(label)
+            .when(action == Action::Monitor && self.monitor.is_some(), |el| {
+                el.child(format!("({}초)", self.remaining))
+            })
             .when_else(
                 enabled,
                 |el| {
@@ -342,7 +345,16 @@ impl Panel {
             .child(
                 col()
                     .gap(px(7.))
-                    .child(small().child("입력 장치"))
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(small().child("입력 장치"))
+                            .child(
+                                small()
+                                    .text_size(px(12.))
+                                    .child("실시간 미리 듣기 · 이어폰 권장"),
+                            ),
+                    )
                     .child(self.devices(cx)),
             )
             .child(self.meter())
@@ -356,7 +368,23 @@ impl Panel {
                         "",
                         ButtonStyle::Primary,
                     ))
-                    .child(self.preview_button(cx, "미리 듣기")),
+                    .child(if self.monitor.is_some() {
+                        self.button(
+                            cx,
+                            Action::Monitor,
+                            "정지",
+                            "\u{e71a}",
+                            ButtonStyle::Warning,
+                        )
+                    } else {
+                        self.button(
+                            cx,
+                            Action::Monitor,
+                            "미리 듣기",
+                            "\u{e768}",
+                            ButtonStyle::Secondary,
+                        )
+                    }),
             )
     }
 
@@ -688,7 +716,11 @@ impl Render for Panel {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
                 if e.keystroke.key == "escape" {
-                    this.act(Action::Back, cx);
+                    if this.monitor.is_some() && !this.menu {
+                        this.act(Action::Monitor, cx);
+                    } else {
+                        this.act(Action::Back, cx);
+                    }
                 }
             }))
             .size_full()
