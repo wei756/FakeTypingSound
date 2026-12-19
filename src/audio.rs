@@ -263,7 +263,7 @@ mod tests {
             take.append(chunk, 2, rate * RECORD_SECS);
         }
         let bank = Bank::extract(take.samples.into_inner().unwrap(), rate as u32).unwrap();
-        // First attack is in the ignored mouse-click interval.
+        // The first attack is in the short noise baseline interval.
         assert_eq!(bank.clips.len(), 15);
         let restored = Arc::new(Bank::decode(&bank.encode()).unwrap());
         let mut mixer = Mixer::new(restored, 80);

@@ -6,6 +6,9 @@ pub const RECORD_SECS: usize = 8;
 const MAX_CLIPS: usize = 32;
 const TAIL_MS: usize = 210;
 const VOICES: usize = 16;
+// The attack is preceded by 7 ms of audio. Reach full gain before the key hits.
+const FADE_IN_MS: usize = 6;
+const FADE_OUT_MS: usize = 32;
 
 #[derive(Debug)]
 pub struct Bank {
@@ -34,8 +37,8 @@ impl Bank {
             prev = *s;
             *s = out;
         }
-        // Ignore the initial click. Estimate the noise floor across the take so
-        // a loud click or an early keystroke cannot set the threshold alone.
+        // Estimate the noise floor across the take so a single loud strike
+        // cannot set the threshold alone.
         let step = ms(4);
         let levels: Vec<_> = samples.chunks(step).map(peak).collect();
         let mut sorted = levels.clone();
@@ -45,7 +48,9 @@ impl Bank {
             .max(sorted[sorted.len() * 98 / 100] * 0.10)
             .max(0.001);
         let mut starts = Vec::new();
-        let mut i = ms(280) / step;
+        // The countdown now takes place before capture. Only skip enough
+        // frames to establish the local baseline used by the onset detector.
+        let mut i = 8;
         while i + ms(60) / step < levels.len() && starts.len() < MAX_CLIPS {
             let before = peak(&levels[i - 8..i - 1]);
             let attack = peak(&levels[i..i + 4]);
@@ -134,11 +139,24 @@ pub struct Mixer {
     previous: Option<usize>,
     rng: fastrand::Rng,
     volume: f32,
+    fade_in: Vec<f32>,
+    fade_out: Vec<f32>,
+}
+
+// Precompute a raised cosine with zero slope at both ends. Index the ramps
+// from each edge of the clip, including clips from older portable builds.
+fn fade_ramp(rate: u32, ms: usize) -> Vec<f32> {
+    let frames = rate as usize * ms / 1000;
+    (0..frames)
+        .map(|n| 0.5 - 0.5 * (std::f32::consts::PI * n as f32 / frames as f32).cos())
+        .collect()
 }
 
 impl Mixer {
     pub fn new(bank: Arc<Bank>, volume: u8) -> Self {
         Self {
+            fade_in: fade_ramp(bank.rate, FADE_IN_MS),
+            fade_out: fade_ramp(bank.rate, FADE_OUT_MS),
             bank,
             voices: [Voice::default(); VOICES],
             cursor: 0,
@@ -183,7 +201,13 @@ impl Mixer {
                     break;
                 }
                 let mix = voice.offset - pos as f32;
-                *sample += (clip[pos] + mix * (clip[pos + 1] - clip[pos])) * voice.gain;
+                let envelope = self
+                    .fade_in
+                    .get(pos)
+                    .or_else(|| self.fade_out.get(clip.len() - 2 - pos))
+                    .copied()
+                    .unwrap_or(1.);
+                *sample += (clip[pos] + mix * (clip[pos + 1] - clip[pos])) * voice.gain * envelope;
                 voice.offset += voice.speed;
             }
         }
@@ -230,6 +254,47 @@ mod tests {
             assert_eq!(copy.clips.len(), 9);
             assert!(Bank::decode(&bytes[..bytes.len() - 1]).is_err());
         }
+    }
+
+    #[test]
+    fn smooth_both_edges_even_for_legacy_clips_with_hard_cuts() {
+        for rate in [8000, 44100, 48000, 96000, 192000] {
+            let frames = rate as usize / 5;
+            let bank = Bank {
+                rate,
+                clips: vec![vec![0.5; frames]; 3],
+            };
+            let saved = bank.encode();
+            let mut mixer = Mixer::new(Arc::new(Bank::decode(&saved).unwrap()), 100);
+            mixer.strike();
+            mixer.voices[0].speed = 1.;
+            let mut dst = vec![0.; frames + 10];
+            // Several callbacks may occur within one fade.
+            for part in dst.chunks_mut(97) {
+                mixer.render(part, 100);
+            }
+            let head = rate as usize * FADE_IN_MS / 1000;
+            let tail = rate as usize * FADE_OUT_MS / 1000;
+            let full = dst[frames / 2];
+            assert!(full > 0.39);
+            assert_eq!(dst[0], 0.);
+            assert!(dst[1] < full * 0.002);
+            assert_eq!(dst[head], full);
+            assert_eq!(dst[frames - tail - 2], full);
+            assert!(dst[frames - 3] < full * 0.002);
+            assert!(dst[frames - 2..].iter().all(|x| *x == 0.));
+            assert!(dst[..head].is_sorted());
+            assert!(dst[frames - tail..].iter().rev().is_sorted());
+        }
+    }
+
+    #[test]
+    fn accepts_early_strikes_after_countdown() {
+        let mut samples = vec![0.; 48000];
+        for index in [2400, 16800, 31200] {
+            samples[index] = 0.75;
+        }
+        assert_eq!(Bank::extract(samples, 48000).unwrap().clips.len(), 3);
     }
 
     #[test]
