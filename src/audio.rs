@@ -225,7 +225,7 @@ impl Player {
         let _ = self
             .control
             .pending
-            .fetch_update(Relaxed, Relaxed, |n| Some((n + 1).min(16)));
+            .try_update(Relaxed, Relaxed, |n| Some((n + 1).min(16)));
         if !self.playing {
             self.stream.play()?;
             self.playing = true;
