@@ -97,6 +97,7 @@ struct Panel {
     draft: Option<Arc<Bank>>,
     quiet: Option<Recording>,
     remaining: usize,
+    remaining_fraction: f32,
     capture: Option<Capture>,
     monitor: Option<Monitor>,
     peak: f32,
@@ -139,6 +140,7 @@ impl Panel {
             draft: None,
             quiet: None,
             remaining: 0,
+            remaining_fraction: 0.,
             capture: None,
             monitor: None,
             peak: 0.,
@@ -307,7 +309,6 @@ impl Panel {
         self.peak = 0.;
         match target {
             Screen::Welcome | Screen::Main => {
-                // The delete confirmation still needs the clip count during its fade-out.
                 if target == Screen::Welcome {
                     self.bank = None;
                 }
@@ -333,7 +334,7 @@ impl Panel {
     }
 
     fn count_down(&mut self, phase: Phase, cx: &mut Context<Self>) {
-        self.remaining = phase.countdown() as usize;
+        self.remaining = Phase::COUNTDOWN as usize;
         let generation = self.generation;
         let fade = if cx.reduce_motion() {
             Duration::ZERO
@@ -342,8 +343,8 @@ impl Panel {
         };
         cx.spawn(async move |this, cx| {
             let start = Instant::now();
-            for elapsed in 1..=phase.countdown() {
-                let last = elapsed == phase.countdown();
+            for elapsed in 1..=Phase::COUNTDOWN {
+                let last = elapsed == Phase::COUNTDOWN;
                 let deadline =
                     Duration::from_secs(elapsed as u64) - if last { fade } else { Duration::ZERO };
                 cx.background_executor()
@@ -356,7 +357,7 @@ impl Panel {
                     if last {
                         this.go(Screen::Recording(phase), cx);
                     } else {
-                        this.remaining = (phase.countdown() - elapsed) as usize;
+                        this.remaining = (Phase::COUNTDOWN - elapsed) as usize;
                         cx.notify();
                     }
                     true
@@ -390,7 +391,6 @@ impl Panel {
             "트레이가 종료되었습니다. 앱을 다시 실행해 주세요."
         );
         let monitor = Monitor::start(input).inspect_err(|_| tray::reload())?;
-        self.remaining = monitor.remaining();
         self.monitor = Some(monitor);
         self.watch_input(cx);
         Ok(())
@@ -398,6 +398,7 @@ impl Panel {
 
     fn start_capture(&mut self, phase: Phase, cx: &mut Context<Self>) -> Result<()> {
         self.remaining = phase.duration();
+        self.remaining_fraction = 1.;
         let input = self
             .inputs
             .get(self.selected)
@@ -435,15 +436,11 @@ impl Panel {
                 let Some(monitor) = &self.monitor else {
                     return false;
                 };
-                self.remaining = monitor.remaining();
                 self.peak = monitor.peak().max(self.peak * 0.81);
-                if monitor.failed() || self.remaining == 0 {
-                    if monitor.failed() {
-                        self.error = Some(
-                            "미리 듣기가 중단되었습니다. 마이크와 출력 장치를 확인해 주세요."
-                                .into(),
-                        );
-                    }
+                if monitor.failed() {
+                    self.error = Some(
+                        "미리 듣기가 중단되었습니다. 마이크와 출력 장치를 확인해 주세요.".into(),
+                    );
                     self.stop_monitor();
                     cx.notify();
                     return false;
@@ -461,7 +458,8 @@ impl Panel {
                     return false;
                 }
                 self.peak = capture.peak().max(self.peak * 0.81);
-                let seconds = capture.remaining();
+                let (seconds, fraction) = capture.remaining();
+                self.remaining_fraction = fraction;
                 if seconds == 0 {
                     self.finish(phase, cx);
                     return false;

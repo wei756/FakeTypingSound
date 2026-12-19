@@ -18,7 +18,7 @@ use std::{
 mod monitor;
 pub use monitor::Monitor;
 
-const QUIET_SECS: usize = 2;
+const QUIET_SECS: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -27,12 +27,7 @@ pub enum Phase {
 }
 
 impl Phase {
-    pub fn countdown(self) -> u8 {
-        match self {
-            Self::Quiet => 5,
-            Self::Typing => 3,
-        }
-    }
+    pub const COUNTDOWN: u8 = 3;
 
     pub fn duration(self) -> usize {
         match self {
@@ -245,9 +240,13 @@ impl Capture {
         })
     }
 
-    pub fn remaining(&self) -> usize {
-        let elapsed = self.take.frames.load(Relaxed) / self.rate;
-        self.phase.duration().saturating_sub(elapsed as usize)
+    pub fn remaining(&self) -> (usize, f32) {
+        let total = self.phase.duration() * self.rate as usize;
+        let left = total.saturating_sub(self.take.frames.load(Relaxed) as usize);
+        (
+            left.div_ceil(self.rate as usize),
+            left as f32 / total as f32,
+        )
     }
 
     pub fn peak(&self) -> f32 {
@@ -352,11 +351,8 @@ mod tests {
 
     #[test]
     fn separate_passes_have_distinct_timers_and_require_matching_rates() {
-        assert_eq!((Phase::Quiet.countdown(), Phase::Quiet.duration()), (5, 2));
-        assert_eq!(
-            (Phase::Typing.countdown(), Phase::Typing.duration()),
-            (3, 8)
-        );
+        assert_eq!((Phase::COUNTDOWN, Phase::Quiet.duration()), (3, 5));
+        assert_eq!((Phase::COUNTDOWN, Phase::Typing.duration()), (3, 8));
         let quiet = Recording {
             samples: vec![0.; 48000 * QUIET_SECS],
             rate: 48000,

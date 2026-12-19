@@ -5,7 +5,30 @@ use realfft::RealFftPlanner;
 use std::f32::consts::TAU;
 
 const BLOCKS: usize = 10;
+const REFERENCE_SECS: usize = 2;
 const MIN_GAIN: f32 = 0.10;
+
+// For equal-length windows the minimum sum of squares also minimizes RMS.
+// Slide one sample at a time, including both ends, without allocating a copy.
+fn quietest(ambient: &[f32], rate: u32) -> Result<&[f32]> {
+    let len = rate as usize * REFERENCE_SECS;
+    ensure!(
+        len > 0 && ambient.len() >= len,
+        "묵음 녹음이 너무 짧습니다."
+    );
+    let power = |sample: f32| f64::from(sample).powi(2);
+    let mut energy: f64 = ambient[..len].iter().copied().map(power).sum();
+    let mut lowest = energy;
+    let mut start = 0;
+    for end in len..ambient.len() {
+        energy += power(ambient[end]) - power(ambient[end - len]);
+        if energy < lowest {
+            lowest = energy;
+            start = end + 1 - len;
+        }
+    }
+    Ok(&ambient[start..start + len])
+}
 
 // Combine neighbouring bins to reduce isolated, whistle-like artifacts.
 fn local_power(power: &[f32], i: usize) -> f32 {
@@ -13,6 +36,7 @@ fn local_power(power: &[f32], i: usize) -> f32 {
 }
 
 pub fn reduce(quiet: &[f32], typing: &[f32], rate: u32) -> Result<Vec<f32>> {
+    let quiet = quietest(quiet, rate)?;
     let len = (rate as usize / 48).next_power_of_two();
     let hop = len / 4;
     let bins = len / 2 + 1;
@@ -27,14 +51,8 @@ pub fn reduce(quiet: &[f32], typing: &[f32], rate: u32) -> Result<Vec<f32>> {
         .map(|i| 0.5 - 0.5 * (TAU * i as f32 / len as f32).cos())
         .collect();
 
-    // Skip microphone startup and the handoff to typing. Trim the loudest
-    // blocks per frequency so one stray tap won't mask similar key sounds.
-    let margin = rate as usize / 10;
-    ensure!(
-        quiet.len() >= 2 * margin + BLOCKS * len,
-        "묵음 녹음이 너무 짧습니다."
-    );
-    let quiet = &quiet[margin..quiet.len() - margin];
+    // Trim per-frequency outliers within the chosen two seconds.
+    ensure!(quiet.len() >= BLOCKS * len, "묵음 녹음이 너무 짧습니다.");
     let block_len = quiet.len() / BLOCKS;
     let mut blocks = vec![[0.0; BLOCKS]; bins];
     let frames_per_block = 1 + (block_len - len) / hop;
@@ -99,6 +117,34 @@ pub fn reduce(quiet: &[f32], typing: &[f32], rate: u32) -> Result<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selects_two_contiguous_seconds_even_between_second_boundaries() {
+        let rate = 8000;
+        for start in [0, 9371, 3 * rate] {
+            let mut ambient = vec![0.4; 5 * rate];
+            let span = start..start + 2 * rate;
+            ambient[span.clone()].fill(-0.02);
+            let selected = quietest(&ambient, rate as u32).unwrap();
+            assert_eq!(selected, &ambient[span]);
+            assert_eq!(selected.as_ptr(), ambient[start..].as_ptr());
+        }
+        assert!(quietest(&vec![0.; 2 * rate - 1], rate as u32).is_err());
+    }
+
+    #[test]
+    fn louder_parts_of_the_five_second_take_do_not_affect_the_noise_profile() {
+        let rate = 8000;
+        let mut ambient = vec![0.3; 5 * rate];
+        let reference = &mut ambient[997..997 + 2 * rate];
+        let mut rng = fastrand::Rng::with_seed(123);
+        for sample in reference.iter_mut() {
+            *sample = 0.01 * (rng.f32() - 0.5);
+        }
+        let typing = vec![0.08; rate];
+        let expected = reduce(reference, &typing, rate as u32).unwrap();
+        assert_eq!(reduce(&ambient, &typing, rate as u32).unwrap(), expected);
+    }
 
     fn rms(samples: &[f32]) -> f32 {
         (samples.iter().map(|x| x * x).sum::<f32>() / samples.len() as f32).sqrt()

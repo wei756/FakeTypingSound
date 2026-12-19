@@ -1,17 +1,13 @@
-//! A short live microphone check. Neither the recorder nor the sample bank is involved.
+//! Live microphone monitoring. Neither the recorder nor the sample bank is involved.
 use super::{Input, mono_output};
 use anyhow::{Context, Result};
 use cpal::{Stream, traits::StreamTrait};
 use rtrb::{Consumer, Producer, RingBuffer};
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
-    },
-    time::{Duration, Instant},
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
 };
 
-const LIMIT: Duration = Duration::from_secs(10);
 const GAIN: f32 = 0.5;
 
 pub struct Monitor {
@@ -19,7 +15,6 @@ pub struct Monitor {
     _output: Stream,
     peak: Arc<AtomicU32>,
     failed: Arc<AtomicBool>,
-    started: Instant,
 }
 
 impl Monitor {
@@ -34,13 +29,9 @@ impl Monitor {
         let meter = peak.clone();
         let speaker =
             mono_output(rate, &failed, move |dst| output.render(dst)).context(out_error)?;
-        let started = Instant::now();
         let mic = input
             .stream(&format, &failed, move |frames| {
-                // Stop forwarding even if the settings window stops responding.
-                if started.elapsed() < LIMIT {
-                    meter.fetch_max(forward(&mut tx, frames).to_bits(), Relaxed);
-                }
+                meter.fetch_max(forward(&mut tx, frames).to_bits(), Relaxed);
             })
             .context(mic_error)?;
         speaker.play().context(out_error)?;
@@ -50,14 +41,7 @@ impl Monitor {
             _output: speaker,
             peak,
             failed,
-            started,
         })
-    }
-
-    pub fn remaining(&self) -> usize {
-        LIMIT
-            .as_secs()
-            .saturating_sub(self.started.elapsed().as_secs()) as usize
     }
 
     pub fn peak(&self) -> f32 {

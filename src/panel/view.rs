@@ -284,9 +284,6 @@ impl Panel {
             })
             .when(action == Action::Instructions, |el| el.child(dot(10., INK)))
             .child(label)
-            .when(action == Action::Monitor && self.monitor.is_some(), |el| {
-                el.child(format!("({}초)", self.remaining))
-            })
             .when_else(
                 enabled,
                 |el| {
@@ -519,17 +516,9 @@ impl Panel {
     }
 
     fn delete(&self, cx: &mut Context<Self>) -> Div {
-        let count = self.bank.as_ref().map_or(0, |b| b.clips.len());
         centered()
             .gap(px(28.))
-            .child(
-                centered()
-                    .gap(px(12.))
-                    .child(heading("저장한 타건음을 모두 삭제할까요?"))
-                    .child(small().child(format!(
-                        "타건음 {count}개는 복구할 수 없습니다. 볼륨과 장치 설정은 유지됩니다."
-                    ))),
-            )
+            .child(heading("저장한 타건음을 모두 삭제할까요?"))
             .child(
                 row()
                     .gap(px(12.))
@@ -672,9 +661,10 @@ impl Render for Panel {
             Screen::Setup => self.setup(cx),
             Screen::Prepare(Phase::Quiet) => self.quiet_intro(cx),
             Screen::Prepare(Phase::Typing) => self.typing_intro(cx),
-            Screen::Countdown(phase) => {
-                centered().child(illustration::countdown(phase.countdown(), self.remaining))
-            }
+            Screen::Countdown(_) => centered()
+                .gap(px(28.))
+                .child(heading("곧 녹음이 시작됩니다."))
+                .child(illustration::countdown(Phase::COUNTDOWN, self.remaining)),
             Screen::Recording(phase) => self.recording(phase),
             Screen::Review => self.review(cx),
             Screen::Main => self.main_screen(cx),
