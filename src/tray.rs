@@ -1,5 +1,6 @@
 //! Lightweight resident process. Only the settings child initializes GPUI.
 //! Wait for messages, scheduled playback, or the settings process to exit.
+mod keys;
 mod timing;
 use crate::{
     audio::Player,
@@ -7,6 +8,7 @@ use crate::{
     storage::{self, Preferences},
 };
 use anyhow::{Context, Result, ensure};
+use keys::HeldKeys;
 use std::{
     env, io,
     os::windows::io::AsRawHandle,
@@ -39,7 +41,7 @@ const MUTE: u32 = WM_APP + 6;
 const VOLUME: u32 = WM_APP + 7;
 const RESTORE_ICON: u32 = WM_APP + 8;
 const PANEL_READY: u32 = WM_APP + 9;
-const FLASH_KEYCAP: u32 = WM_APP + 0x241;
+const KEYCAP_STATE: u32 = WM_APP + 0x241;
 const IDLE: usize = 10;
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(u32::MAX);
 
@@ -63,11 +65,10 @@ pub fn set_volume(volume: u8) {
     send(VOLUME, volume as usize);
 }
 
-// Only the settings process owns this sender. A pending redraw is sufficient
-// even if several presses arrive while the panel is painting a single frame.
-static FLASH: OnceLock<async_channel::Sender<()>> = OnceLock::new();
+// The panel receives only the aggregate state, never individual key codes.
+static KEYCAP: OnceLock<async_channel::Sender<bool>> = OnceLock::new();
 
-pub fn keycap_events(window: &gpui::Window) -> Option<async_channel::Receiver<()>> {
+pub fn keycap_events(window: &gpui::Window) -> Option<async_channel::Receiver<bool>> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()
@@ -76,7 +77,7 @@ pub fn keycap_events(window: &gpui::Window) -> Option<async_channel::Receiver<()
     };
     let hwnd = handle.hwnd.get() as HWND;
     let (tx, rx) = async_channel::bounded(1);
-    FLASH.set(tx).ok()?;
+    KEYCAP.set(tx).ok()?;
     // GPUI creates and destroys this single window on its UI thread.
     if unsafe { SetWindowSubclass(hwnd, Some(panel_messages), 1, 0) } == 0 {
         return None;
@@ -93,15 +94,16 @@ unsafe extern "system" fn panel_messages(
     id: usize,
     _: usize,
 ) -> LRESULT {
-    if message == FLASH_KEYCAP {
-        if let Some(sender) = FLASH.get() {
-            let _ = sender.try_send(());
+    if message == KEYCAP_STATE {
+        if let Some(sender) = KEYCAP.get() {
+            // A release must replace any press still waiting for a UI frame.
+            let _ = sender.force_send(w != 0);
         }
         return 0;
     }
     if message == WM_NCDESTROY {
         unsafe { RemoveWindowSubclass(hwnd, Some(panel_messages), id) };
-        if let Some(sender) = FLASH.get() {
+        if let Some(sender) = KEYCAP.get() {
             sender.close();
         }
     }
@@ -139,7 +141,7 @@ fn listen(hwnd: HWND, active: bool) -> Result<()> {
         usUsagePage: 1,
         usUsage: 6,
         dwFlags: if active {
-            RIDEV_INPUTSINK
+            RIDEV_INPUTSINK | RIDEV_DEVNOTIFY
         } else {
             RIDEV_REMOVE
         },
@@ -151,11 +153,9 @@ fn listen(hwnd: HWND, active: bool) -> Result<()> {
     Ok(())
 }
 
-fn pressed(handle: LPARAM) -> bool {
+fn keyboard_input(handle: LPARAM) -> Option<(usize, RAWKEYBOARD)> {
     let mut raw = RAWINPUT::default();
     let mut len = size_of::<RAWINPUT>() as u32;
-    // Only inspect the device type and press/release bit. No key identifiers,
-    // characters or event history are extracted, transmitted or stored.
     unsafe {
         let read = GetRawInputData(
             handle as HRAWINPUT,
@@ -164,9 +164,10 @@ fn pressed(handle: LPARAM) -> bool {
             &mut len,
             size_of::<RAWINPUTHEADER>() as u32,
         );
-        read != u32::MAX
-            && raw.header.dwType == RIM_TYPEKEYBOARD
-            && (raw.data.keyboard.Flags as u32 & RI_KEY_BREAK) == 0
+        if read == u32::MAX || raw.header.dwType != RIM_TYPEKEYBOARD {
+            return None;
+        }
+        Some((raw.header.hDevice as usize, raw.data.keyboard))
     }
 }
 
@@ -236,6 +237,7 @@ struct Resident {
     panel: Option<Child>,
     panel_hwnd: HWND,
     player: Option<Player>,
+    held: HeldKeys,
     timing: Timing,
     bank: Option<Arc<Bank>>,
     volume: u8,
@@ -271,6 +273,10 @@ impl Resident {
     }
 
     fn mute(&mut self) -> Result<()> {
+        if self.held.any() {
+            self.held = HeldKeys::default();
+            self.sync_keycap();
+        }
         self.timing.clear();
         self.player = None;
         self.retry = None;
@@ -325,11 +331,10 @@ impl Resident {
         });
     }
 
-    fn on_press(&mut self) {
-        self.timing.push(Instant::now());
-        // Only audio waits for the randomized deadline.
-        if !self.panel_hwnd.is_null() && unsafe { IsIconic(self.panel_hwnd) } == 0 {
-            unsafe { PostMessageW(self.panel_hwnd, FLASH_KEYCAP, 0, 0) };
+    fn sync_keycap(&self) {
+        // Keep the state current even if the window is minimized on release.
+        if !self.panel_hwnd.is_null() {
+            unsafe { PostMessageW(self.panel_hwnd, KEYCAP_STATE, self.held.any() as usize, 0) };
         }
     }
 
@@ -375,8 +380,10 @@ impl Resident {
             if count == 1 && event == WAIT_OBJECT_0 {
                 self.panel = None;
                 self.panel_hwnd = null_mut();
-                // Closing the panel mid-take must also restore the previous bank.
-                if let Err(e) = self.load() {
+                // Restore a suspended bank without resetting live held keys on normal close.
+                if !self.listening
+                    && let Err(e) = self.load()
+                {
                     self.status("설정 확인 필요");
                     report(&e.to_string());
                 }
@@ -385,11 +392,27 @@ impl Resident {
             while unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } != 0 {
                 match msg.message {
                     WM_INPUT => {
-                        if self.listening && pressed(msg.lParam) {
-                            self.on_press();
+                        if self.listening
+                            && let Some((device, key)) = keyboard_input(msg.lParam)
+                        {
+                            let was_held = self.held.any();
+                            if self.held.update(device, key) {
+                                self.timing.push(Instant::now());
+                            }
+                            if was_held != self.held.any() {
+                                self.sync_keycap();
+                            }
                         }
                         unsafe {
                             DefWindowProcW(msg.hwnd, msg.message, msg.wParam, msg.lParam);
+                        }
+                    }
+                    WM_INPUT_DEVICE_CHANGE if msg.wParam == GIDC_REMOVAL as usize => {
+                        if self.held.any() {
+                            self.held.disconnect(msg.lParam as usize);
+                            if !self.held.any() {
+                                self.sync_keycap();
+                            }
                         }
                     }
                     TRAY_CLICK => match msg.lParam as u32 {
@@ -410,6 +433,9 @@ impl Resident {
                         unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
                         if self.panel.as_ref().is_some_and(|child| child.id() == pid) {
                             self.panel_hwnd = hwnd;
+                            if self.held.any() {
+                                self.sync_keycap();
+                            }
                         }
                     }
                     OPEN => self.open()?,
@@ -533,6 +559,7 @@ pub fn run(background: bool) -> Result<()> {
         panel: None,
         panel_hwnd: null_mut(),
         player: None,
+        held: HeldKeys::default(),
         timing: Timing::new(),
         bank: None,
         volume: 0,

@@ -89,7 +89,8 @@ struct Panel {
     screen: Screen,
     leaving: bool,
     transition_id: usize,
-    keycap_press: usize,
+    keycap_held: bool,
+    keycap_transition: usize,
     inputs: Vec<Input>,
     selected: usize,
     menu: bool,
@@ -134,7 +135,8 @@ impl Panel {
             },
             leaving: false,
             transition_id: 0,
-            keycap_press: 0,
+            keycap_held: false,
+            keycap_transition: 0,
             inputs: Vec::new(),
             selected: 0,
             menu: false,
@@ -158,18 +160,19 @@ impl Panel {
     }
 
     fn animate_keycap(window: &gpui::Window, cx: &mut Context<Self>) {
-        let Some(presses) = tray::keycap_events(window) else {
+        let Some(states) = tray::keycap_events(window) else {
             return;
         };
         cx.spawn(async move |this, cx| {
-            while presses.recv().await.is_ok() {
+            while let Ok(held) = states.recv().await {
                 let updated = this.update(cx, |this, cx| {
-                    if this.screen == Screen::Main
-                        && !this.leaving
-                        && this.settings.enabled
-                        && !cx.reduce_motion()
-                    {
-                        this.keycap_press = this.keycap_press.wrapping_add(1);
+                    this.keycap_held = held && this.settings.enabled;
+                    if this.screen == Screen::Main && !this.leaving && this.settings.enabled {
+                        this.keycap_transition = if cx.reduce_motion() {
+                            0
+                        } else {
+                            this.keycap_transition.wrapping_add(1)
+                        };
                         cx.notify();
                     }
                 });
@@ -274,7 +277,8 @@ impl Panel {
                 next.enabled = !next.enabled;
                 next.save()?;
                 self.settings = next;
-                self.keycap_press = 0;
+                self.keycap_held = false;
+                self.keycap_transition = 0;
                 tray::reload();
             }
             Action::Startup => {
@@ -314,7 +318,7 @@ impl Panel {
         self.preview = None;
         self.menu = false;
         self.leaving = true;
-        self.keycap_press = 0;
+        self.keycap_transition = 0;
         self.transition_id += 1;
         if cx.reduce_motion() {
             self.enter(target, cx);

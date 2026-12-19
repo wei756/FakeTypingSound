@@ -48,7 +48,7 @@ fn symbol(glyph: &'static str) -> Div {
         .child(glyph)
 }
 
-fn brand(press: usize) -> Div {
+fn brand(held: bool, transition: usize) -> Div {
     let cap = div()
         .w(px(80.))
         .h(px(71.))
@@ -68,13 +68,14 @@ fn brand(press: usize) -> Div {
                 ),
         );
     // The base stays on the same baseline while the top travels into it.
-    let cap = if press == 0 {
-        cap.into_any_element()
+    let height = move |t| px(71. - illustration::key_travel(held, t));
+    let cap = if transition == 0 {
+        cap.h(height(1.)).into_any_element()
     } else {
         cap.with_animation(
-            ("keycap", press),
-            Animation::new(Duration::from_millis(165)).with_max_fps(60.),
-            |el, t| el.h(px(71. - illustration::key_travel(t))),
+            ("keycap", transition),
+            Animation::new(Duration::from_millis(if held { 26 } else { 92 })).with_max_fps(60.),
+            move |el, t| el.h(height(t)),
         )
         .into_any_element()
     };
@@ -483,7 +484,7 @@ impl Panel {
     fn main_screen(&self, cx: &mut Context<Self>) -> Div {
         centered()
             .gap(px(20.))
-            .child(brand(self.keycap_press))
+            .child(brand(self.keycap_held, self.keycap_transition))
             .child(
                 row()
                     .gap(px(12.))
@@ -663,12 +664,10 @@ enum ButtonStyle {
 impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = match self.screen {
-            Screen::Welcome => centered().gap(px(42.)).child(brand(0)).child(self.primary(
-                cx,
-                Action::Setup,
-                "타건음 녹음하기",
-                "\u{e720}",
-            )),
+            Screen::Welcome => centered()
+                .gap(px(42.))
+                .child(brand(false, 0))
+                .child(self.primary(cx, Action::Setup, "타건음 녹음하기", "\u{e720}")),
             Screen::Setup => self.setup(cx),
             Screen::Prepare(Phase::Quiet) => self.quiet_intro(cx),
             Screen::Prepare(Phase::Typing) => self.typing_intro(cx),

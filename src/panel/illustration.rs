@@ -307,8 +307,8 @@ fn smooth(t: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
 
-pub(super) fn key_travel(t: f32) -> f32 {
-    9. * (smooth(t / 0.16) - smooth((t - 0.44) / 0.56))
+pub(super) fn key_travel(held: bool, t: f32) -> f32 {
+    9. * smooth(if held { t } else { 1. - t })
 }
 
 #[derive(Clone, Copy)]
@@ -497,12 +497,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keycap_press_keeps_the_face_above_its_base_then_releases() {
-        assert_eq!(key_travel(0.), 0.);
-        assert_eq!(key_travel(0.25), 9.);
-        assert_eq!(key_travel(1.), 0.);
+    fn keycap_stays_down_until_release_and_never_crosses_the_base() {
+        assert_eq!(key_travel(true, 0.), 0.);
+        assert_eq!(key_travel(true, 1.), 9.);
+        assert_eq!(key_travel(true, 10.), 9.);
+        assert_eq!(key_travel(false, 0.), 9.);
+        assert_eq!(key_travel(false, 1.), 0.);
         for frame in 0..=100 {
-            assert!((0.0..=9.0).contains(&key_travel(frame as f32 / 100.)));
+            let t = frame as f32 / 100.;
+            assert!((0.0..=9.0).contains(&key_travel(true, t)));
+            assert!((0.0..=9.0).contains(&key_travel(false, t)));
         }
     }
 
