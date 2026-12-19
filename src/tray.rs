@@ -1,5 +1,6 @@
 //! Lightweight resident process. Only the settings child initializes GPUI.
-//! Wait on its process handle alongside the message queue, including on crashes.
+//! Wait for messages, scheduled playback, or the settings process to exit.
+mod timing;
 use crate::{
     audio::Player,
     sound::Bank,
@@ -17,6 +18,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use timing::Timing;
 use windows_sys::{
     Win32::{
         Foundation::*,
@@ -234,6 +236,7 @@ struct Resident {
     panel: Option<Child>,
     panel_hwnd: HWND,
     player: Option<Player>,
+    timing: Timing,
     bank: Option<Arc<Bank>>,
     volume: u8,
     listening: bool,
@@ -268,6 +271,7 @@ impl Resident {
     }
 
     fn mute(&mut self) -> Result<()> {
+        self.timing.clear();
         self.player = None;
         self.retry = None;
         if self.listening {
@@ -322,7 +326,14 @@ impl Resident {
     }
 
     fn strike(&mut self) {
-        if !self.listening || self.volume == 0 || self.retry.is_some_and(|t| t > Instant::now()) {
+        if !self.listening {
+            return;
+        }
+        // The visible keycap shares the randomized sound timing.
+        if !self.panel_hwnd.is_null() && unsafe { IsIconic(self.panel_hwnd) } == 0 {
+            unsafe { PostMessageW(self.panel_hwnd, FLASH_KEYCAP, 0, 0) };
+        }
+        if self.volume == 0 || self.retry.is_some_and(|t| t > Instant::now()) {
             return;
         }
         if self.player.as_ref().is_none_or(Player::failed) {
@@ -352,7 +363,7 @@ impl Resident {
                 MsgWaitForMultipleObjectsEx(
                     count,
                     &handle,
-                    INFINITE,
+                    self.timing.wait_ms(Instant::now()).unwrap_or(INFINITE),
                     QS_ALLINPUT,
                     MWMO_INPUTAVAILABLE,
                 )
@@ -374,13 +385,7 @@ impl Resident {
                 match msg.message {
                     WM_INPUT => {
                         if self.listening && pressed(msg.lParam) {
-                            self.strike();
-                            // A payload-free pulse, never the key or its scan code.
-                            if !self.panel_hwnd.is_null()
-                                && unsafe { IsIconic(self.panel_hwnd) } == 0
-                            {
-                                unsafe { PostMessageW(self.panel_hwnd, FLASH_KEYCAP, 0, 0) };
-                            }
+                            self.timing.push(Instant::now());
                         }
                         unsafe {
                             DefWindowProcW(msg.hwnd, msg.message, msg.wParam, msg.lParam);
@@ -427,6 +432,9 @@ impl Resident {
                     VOLUME => {
                         let muted = self.volume == 0;
                         self.volume = msg.wParam.min(100) as u8;
+                        if muted != (self.volume == 0) {
+                            self.timing.clear();
+                        }
                         if let Some(p) = &self.player {
                             p.set_volume(self.volume);
                             if muted != (self.volume == 0) {
@@ -446,6 +454,10 @@ impl Resident {
                         DispatchMessageW(&msg);
                     },
                 }
+            }
+            // Apply pending mute/reload messages before playing a due strike.
+            if self.timing.pop_due(Instant::now()) {
+                self.strike();
             }
         }
     }
@@ -520,6 +532,7 @@ pub fn run(background: bool) -> Result<()> {
         panel: None,
         panel_hwnd: null_mut(),
         player: None,
+        timing: Timing::new(),
         bank: None,
         volume: 0,
         listening: false,
