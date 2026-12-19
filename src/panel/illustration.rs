@@ -75,9 +75,198 @@ pub(super) fn countdown(seconds: u8, remaining: usize) -> impl IntoElement {
         )
 }
 
+pub(super) fn timer(seconds: usize, fraction: f32) -> impl IntoElement {
+    let sector = canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let radius = 94.;
+            let center = bounds.center();
+            let corner = point(px(radius), px(radius));
+            window.paint_quad(quad(
+                Bounds::new(center - corner, size(px(radius * 2.), px(radius * 2.))),
+                px(radius),
+                rgb(0x262626),
+                px(2.),
+                rgb(0x3e3e3e),
+                BorderStyle::Solid,
+            ));
+            if fraction <= 0. {
+                return;
+            }
+            let segments = (fraction * 160.).ceil() as usize;
+            let mut fill = PathBuilder::fill();
+            let mut arc = pen(4.);
+            fill.move_to(center);
+            for i in 0..=segments {
+                let angle = fraction * TAU * i as f32 / segments as f32;
+                let at = center + point(px(radius * angle.sin()), px(-radius * angle.cos()));
+                fill.line_to(at);
+                if i == 0 {
+                    arc.move_to(at);
+                } else {
+                    arc.line_to(at);
+                }
+            }
+            fill.close();
+            paint(window, fill, 0x235246);
+            paint(window, arc, MINT);
+        },
+    )
+    .size_full();
+    div()
+        .relative()
+        .size(px(196.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(div().absolute().inset_0().child(sector))
+        .child(
+            div()
+                .font_weight(FontWeight::BOLD)
+                .text_size(px(54.))
+                .line_height(px(70.))
+                .child(format!("{seconds}초")),
+        )
+}
+
+pub(super) fn quiet() -> impl IntoElement {
+    div()
+        .w(px(210.))
+        .h(px(184.))
+        .flex_shrink_0()
+        .with_animation(
+            "shush",
+            Animation::new(Duration::from_millis(3200))
+                .repeat()
+                .with_max_fps(24.),
+            |el, time| {
+                el.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            let p = |x, y| bounds.origin + point(px(x), px(y));
+                            let lift = 0.5 + 0.5 * (time * TAU).cos();
+                            let white = 0xf1f1f1;
+                            window.paint_quad(quad(
+                                Bounds::new(p(45., 8.), size(px(120.), px(120.))),
+                                px(60.),
+                                rgb(BG),
+                                px(3.),
+                                rgb(white),
+                                BorderStyle::Solid,
+                            ));
+                            let mut face = pen(3.);
+                            let mut accents = pen(2.6);
+                            for side in [-1., 1.] {
+                                let eye = 105. + side * 23.;
+                                face.move_to(p(eye - 9., 56.));
+                                face.curve_to(p(eye + 9., 56.), p(eye, 66.));
+                                for angle in [-0.54f32, 0., 0.54] {
+                                    let ray =
+                                        |r| p(105. + side * angle.cos() * r, 68. + angle.sin() * r);
+                                    accents.move_to(ray(71. + 3. * lift));
+                                    accents.line_to(ray(77. + 12. * lift));
+                                }
+                            }
+                            face.move_to(p(86., 87.));
+                            face.curve_to(p(124., 87.), p(105., 88.));
+                            paint(window, face, white);
+                            paint(window, accents, MINT);
+
+                            // The raised index covers the mouth. Keep the three curled
+                            // fingers together as the wrist moves gently up and down.
+                            let hand = |x, y| p(x, y + 5. * (1. - lift));
+                            for filled in [true, false] {
+                                let mut shape = if filled {
+                                    PathBuilder::fill()
+                                } else {
+                                    pen(2.7)
+                                };
+                                shape.move_to(hand(104., 155.));
+                                shape.cubic_bezier_to(
+                                    hand(88., 126.),
+                                    hand(103., 146.),
+                                    hand(88., 139.),
+                                );
+                                shape.curve_to(hand(95., 114.), hand(88., 120.));
+                                shape.line_to(hand(101., 109.));
+                                // Index tilted towards the lips from the wrist.
+                                shape.line_to(hand(97.5, 72.));
+                                shape.cubic_bezier_to(
+                                    hand(111., 71.),
+                                    hand(97., 62.5),
+                                    hand(109.5, 61.),
+                                );
+                                shape.line_to(hand(115., 110.));
+                                // Successively shorter knuckles, with the fingertips tucked in.
+                                shape.cubic_bezier_to(
+                                    hand(128., 113.),
+                                    hand(120., 104.),
+                                    hand(127., 107.),
+                                );
+                                shape.cubic_bezier_to(
+                                    hand(139., 118.),
+                                    hand(132., 109.),
+                                    hand(138., 112.),
+                                );
+                                shape.cubic_bezier_to(
+                                    hand(149., 126.),
+                                    hand(144., 115.),
+                                    hand(149., 119.),
+                                );
+                                shape.cubic_bezier_to(
+                                    hand(140., 155.),
+                                    hand(151., 143.),
+                                    hand(141., 144.),
+                                );
+                                shape.close();
+                                paint(window, shape, if filled { 0x15211e } else { MINT });
+                            }
+                            let mut folds = pen(2.4);
+                            for (x, y, end) in
+                                [(115., 110., 123.), (128., 113., 126.), (139., 118., 129.)]
+                            {
+                                folds.move_to(hand(x, y));
+                                folds.line_to(hand(x + 1., end));
+                            }
+                            folds.move_to(hand(101., 109.));
+                            folds.line_to(hand(102., 121.));
+                            folds.curve_to(hand(107., 135.), hand(108., 127.));
+                            paint(window, folds, MINT);
+                            let mut nail = pen(1.7);
+                            nail.move_to(hand(101., 76.));
+                            nail.line_to(hand(101., 72.));
+                            nail.cubic_bezier_to(
+                                hand(107.5, 71.5),
+                                hand(101., 67.),
+                                hand(107., 67.),
+                            );
+                            nail.line_to(hand(108., 75.5));
+                            nail.curve_to(hand(101., 76.), hand(104., 78.));
+                            paint(window, nail, 0x4eb59e);
+                            window.paint_quad(quad(
+                                Bounds::new(hand(100., 153.), size(px(45.), px(13.))),
+                                px(4.),
+                                rgb(0x1e4037),
+                                px(2.6),
+                                rgb(MINT),
+                                BorderStyle::Solid,
+                            ));
+                        },
+                    )
+                    .size_full(),
+                )
+            },
+        )
+}
+
 fn smooth(t: f32) -> f32 {
     let t = t.clamp(0., 1.);
     t * t * (3. - 2. * t)
+}
+
+pub(super) fn key_travel(t: f32) -> f32 {
+    9. * (smooth(t / 0.16) - smooth((t - 0.44) / 0.56))
 }
 
 #[derive(Clone, Copy)]
@@ -264,6 +453,16 @@ pub(super) fn keyboard() -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keycap_press_keeps_the_face_above_its_base_then_releases() {
+        assert_eq!(key_travel(0.), 0.);
+        assert_eq!(key_travel(0.25), 9.);
+        assert_eq!(key_travel(1.), 0.);
+        for frame in 0..=100 {
+            assert!((0.0..=9.0).contains(&key_travel(frame as f32 / 100.)));
+        }
+    }
 
     #[test]
     fn finger_contacts_each_key_before_it_moves() {

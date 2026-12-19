@@ -12,7 +12,7 @@ use std::{
     process::{Child, Command},
     ptr::{null, null_mut},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU32, Ordering::Relaxed},
     },
     time::{Duration, Instant},
@@ -36,6 +36,8 @@ const RELOAD: u32 = WM_APP + 5;
 const MUTE: u32 = WM_APP + 6;
 const VOLUME: u32 = WM_APP + 7;
 const RESTORE_ICON: u32 = WM_APP + 8;
+const PANEL_READY: u32 = WM_APP + 9;
+const FLASH_KEYCAP: u32 = WM_APP + 0x241;
 const IDLE: usize = 10;
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(u32::MAX);
 
@@ -57,6 +59,51 @@ pub fn suspend_for_monitor() -> bool {
 }
 pub fn set_volume(volume: u8) {
     send(VOLUME, volume as usize);
+}
+
+// Only the settings process owns this sender. A pending redraw is sufficient
+// even if several presses arrive while the panel is painting a single frame.
+static FLASH: OnceLock<async_channel::Sender<()>> = OnceLock::new();
+
+pub fn keycap_events(window: &gpui::Window) -> Option<async_channel::Receiver<()>> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()
+    else {
+        return None;
+    };
+    let hwnd = handle.hwnd.get() as HWND;
+    let (tx, rx) = async_channel::bounded(1);
+    FLASH.set(tx).ok()?;
+    // GPUI creates and destroys this single window on its UI thread.
+    if unsafe { SetWindowSubclass(hwnd, Some(panel_messages), 1, 0) } == 0 {
+        return None;
+    }
+    send(PANEL_READY, hwnd as usize);
+    Some(rx)
+}
+
+unsafe extern "system" fn panel_messages(
+    hwnd: HWND,
+    message: u32,
+    w: WPARAM,
+    l: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    if message == FLASH_KEYCAP {
+        if let Some(sender) = FLASH.get() {
+            let _ = sender.try_send(());
+        }
+        return 0;
+    }
+    if message == WM_NCDESTROY {
+        unsafe { RemoveWindowSubclass(hwnd, Some(panel_messages), id) };
+        if let Some(sender) = FLASH.get() {
+            sender.close();
+        }
+    }
+    unsafe { DefSubclassProc(hwnd, message, w, l) }
 }
 
 pub fn report(message: &str) {
@@ -185,6 +232,7 @@ fn panel_window(child: &Child) -> HWND {
 struct Resident {
     hwnd: HWND,
     panel: Option<Child>,
+    panel_hwnd: HWND,
     player: Option<Player>,
     bank: Option<Arc<Bank>>,
     volume: u8,
@@ -209,6 +257,7 @@ impl Resident {
             }
             return Ok(());
         }
+        self.panel_hwnd = null_mut();
         self.panel = Some(Command::new(env::current_exe()?).arg("--panel").spawn()?);
         Ok(())
     }
@@ -313,6 +362,7 @@ impl Resident {
             }
             if count == 1 && event == WAIT_OBJECT_0 {
                 self.panel = None;
+                self.panel_hwnd = null_mut();
                 // Closing the panel mid-take must also restore the previous bank.
                 if let Err(e) = self.load() {
                     self.status("설정 확인 필요");
@@ -325,6 +375,12 @@ impl Resident {
                     WM_INPUT => {
                         if self.listening && pressed(msg.lParam) {
                             self.strike();
+                            // A payload-free pulse, never the key or its scan code.
+                            if !self.panel_hwnd.is_null()
+                                && unsafe { IsIconic(self.panel_hwnd) } == 0
+                            {
+                                unsafe { PostMessageW(self.panel_hwnd, FLASH_KEYCAP, 0, 0) };
+                            }
                         }
                         unsafe {
                             DefWindowProcW(msg.hwnd, msg.message, msg.wParam, msg.lParam);
@@ -341,6 +397,14 @@ impl Resident {
                     },
                     RESTORE_ICON => {
                         icon(self.hwnd, NIM_ADD, self.status);
+                    }
+                    PANEL_READY => {
+                        let hwnd = msg.wParam as HWND;
+                        let mut pid = 0;
+                        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+                        if self.panel.as_ref().is_some_and(|child| child.id() == pid) {
+                            self.panel_hwnd = hwnd;
+                        }
                     }
                     OPEN => self.open()?,
                     EXIT | WM_QUIT => return Ok(()),
@@ -454,6 +518,7 @@ pub fn run(background: bool) -> Result<()> {
     let mut app = Resident {
         hwnd,
         panel: None,
+        panel_hwnd: null_mut(),
         player: None,
         bank: None,
         volume: 0,

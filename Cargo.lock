@@ -1163,10 +1163,12 @@ name = "fake-typing-sound"
 version = "0.2.2"
 dependencies = [
  "anyhow",
+ "async-channel",
  "cpal",
  "fastrand",
  "gpui",
  "gpui_platform",
+ "raw-window-handle",
  "realfft",
  "rtrb",
  "serde",

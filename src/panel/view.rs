@@ -48,7 +48,7 @@ fn symbol(glyph: &'static str) -> Div {
         .child(glyph)
 }
 
-fn brand() -> Div {
+fn brand(press: usize) -> Div {
     let cap = div()
         .w(px(80.))
         .h(px(71.))
@@ -67,12 +67,27 @@ fn brand() -> Div {
                         .map(|h| div().w(px(6.)).h(px(h)).rounded_full().bg(rgb(INK))),
                 ),
         );
-    col().items_center().gap(px(12.)).child(cap).child(
-        bold()
-            .font_family("Segoe UI")
-            .text_size(px(31.))
-            .child("FakeTypingSound"),
-    )
+    // The base stays on the same baseline while the top travels into it.
+    let cap = if press == 0 {
+        cap.into_any_element()
+    } else {
+        cap.with_animation(
+            ("keycap", press),
+            Animation::new(Duration::from_millis(165)).with_max_fps(60.),
+            |el, t| el.h(px(71. - illustration::key_travel(t))),
+        )
+        .into_any_element()
+    };
+    col()
+        .items_center()
+        .gap(px(12.))
+        .child(col().h(px(71.)).justify_end().child(cap))
+        .child(
+            bold()
+                .font_family("Segoe UI")
+                .text_size(px(31.))
+                .child("FakeTypingSound"),
+        )
 }
 
 fn footer(saved: bool) -> Div {
@@ -342,16 +357,7 @@ impl Panel {
             .child(
                 col()
                     .gap(px(7.))
-                    .child(
-                        row()
-                            .justify_between()
-                            .child(small().child("입력 장치"))
-                            .child(
-                                small()
-                                    .text_size(px(12.))
-                                    .child("실시간 미리 듣기 · 이어폰 권장"),
-                            ),
-                    )
+                    .child(small().child("입력 장치"))
                     .child(self.devices(cx)),
             )
             .child(self.meter())
@@ -387,13 +393,14 @@ impl Panel {
 
     fn quiet_intro(&self, cx: &mut Context<Self>) -> Div {
         centered()
-            .gap(px(36.))
+            .gap(px(28.))
             .child(
                 centered()
                     .gap(px(10.))
                     .child(heading("먼저 아무 소리도 내지 마세요."))
                     .child(secondary("준비가 되었으면 녹음 시작 버튼을 눌러주세요.")),
             )
+            .child(illustration::quiet())
             .child(
                 centered()
                     .gap(px(17.))
@@ -429,15 +436,11 @@ impl Panel {
     fn recording(&self, phase: Phase) -> Div {
         centered()
             .gap(px(26.))
-            .when(phase == Phase::Quiet, |el| {
-                el.child(heading("아무 소리도 내지 마세요."))
-            })
-            .child(
-                bold()
-                    .text_size(px(66.))
-                    .text_color(rgb(MINT))
-                    .child(format!("{}초", self.remaining)),
-            )
+            .child(heading(match phase {
+                Phase::Quiet => "아무 소리도 내지 마세요.",
+                Phase::Typing => "타자를 천천히 입력해주세요.",
+            }))
+            .child(illustration::timer(self.remaining, self.remaining_fraction))
             .child(div().w(px(360.)).child(self.meter()))
     }
 
@@ -474,7 +477,7 @@ impl Panel {
     fn main_screen(&self, cx: &mut Context<Self>) -> Div {
         centered()
             .gap(px(20.))
-            .child(brand())
+            .child(brand(self.keycap_press))
             .child(
                 row()
                     .gap(px(12.))
@@ -652,7 +655,7 @@ enum ButtonStyle {
 impl Render for Panel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = match self.screen {
-            Screen::Welcome => centered().gap(px(42.)).child(brand()).child(self.primary(
+            Screen::Welcome => centered().gap(px(42.)).child(brand(0)).child(self.primary(
                 cx,
                 Action::Setup,
                 "타건음 녹음하기",

@@ -10,10 +10,12 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+async-channel = "2.5"
 cpal = "0.18.2"
 fastrand = "2"
 gpui = "=0.3.0"
 gpui_platform = "=0.3.0"
+raw-window-handle = "0.6"
 realfft = { version = "3.5.1", default-features = false }
 rtrb = "0.3"
 serde = { version = "1", features = ["derive"] }

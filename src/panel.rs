@@ -39,6 +39,7 @@ pub fn run() {
             cx.new(|cx| {
                 let focus = cx.focus_handle();
                 window.focus(&focus, cx);
+                Panel::animate_keycap(window, cx);
                 Panel::new(focus)
             })
         });
@@ -88,6 +89,7 @@ struct Panel {
     screen: Screen,
     leaving: bool,
     transition_id: usize,
+    keycap_press: usize,
     inputs: Vec<Input>,
     selected: usize,
     menu: bool,
@@ -131,6 +133,7 @@ impl Panel {
             },
             leaving: false,
             transition_id: 0,
+            keycap_press: 0,
             inputs: Vec::new(),
             selected: 0,
             menu: false,
@@ -150,6 +153,30 @@ impl Panel {
             slider: Rc::default(),
             dragging: false,
         }
+    }
+
+    fn animate_keycap(window: &gpui::Window, cx: &mut Context<Self>) {
+        let Some(presses) = tray::keycap_events(window) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            while presses.recv().await.is_ok() {
+                let updated = this.update(cx, |this, cx| {
+                    if this.screen == Screen::Main
+                        && !this.leaving
+                        && this.settings.enabled
+                        && !cx.reduce_motion()
+                    {
+                        this.keycap_press = this.keycap_press.wrapping_add(1);
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn home(&self) -> Screen {
@@ -245,6 +272,7 @@ impl Panel {
                 next.enabled = !next.enabled;
                 next.save()?;
                 self.settings = next;
+                self.keycap_press = 0;
                 tray::reload();
             }
             Action::Startup => {
@@ -284,6 +312,7 @@ impl Panel {
         self.preview = None;
         self.menu = false;
         self.leaving = true;
+        self.keycap_press = 0;
         self.transition_id += 1;
         if cx.reduce_motion() {
             self.enter(target, cx);
@@ -459,12 +488,12 @@ impl Panel {
                 }
                 self.peak = capture.peak().max(self.peak * 0.81);
                 let (seconds, fraction) = capture.remaining();
+                self.remaining = seconds;
                 self.remaining_fraction = fraction;
                 if seconds == 0 {
                     self.finish(phase, cx);
                     return false;
                 }
-                self.remaining = seconds;
             }
             _ => return false,
         }
