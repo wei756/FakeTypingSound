@@ -43,3 +43,7 @@ cargo test --release --locked --target x86_64-pc-windows-msvc
 배포 스크립트가 사용자 경로를 치환하고 검사합니다. 배포할 때는 개인 녹음이 들어 있을 수 있는 `dist` 폴더 전체 대신 `dist/FakeTypingSound-Windows-x64.zip`만 공유하세요.
 
 </details>
+
+## 라이선스
+
+FakeTypingSound는 [GNU 일반 공중 사용 허가서 제3판 또는 이후 버전](LICENSE)(`GPL-3.0-or-later`)으로 배포합니다. 외부 라이브러리의 라이선스는 포터블 ZIP의 `THIRD-PARTY-NOTICES.txt`에서 확인할 수 있습니다.

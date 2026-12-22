@@ -50,6 +50,23 @@ try {
     $dist = Join-Path $PSScriptRoot 'dist'
     New-Item -ItemType Directory -Path $dist -Force | Out-Null
 
+    # State the project's version choice separately from the unmodified GPL text.
+    $app = $metadata.packages | Where-Object { $_.id -eq $metadata.resolve.root }
+    $licensePath = Join-Path $dist 'LICENSE.txt'
+    $terms = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'LICENSE'))
+    $license = @"
+FakeTypingSound $($app.version)
+SPDX-License-Identifier: $($app.license)
+Source: $($app.repository)
+
+FakeTypingSound is licensed under the GNU General Public License,
+version 3 or (at your option) any later version, without any warranty.
+See THIRD-PARTY-NOTICES.txt for third-party license terms.
+
+$terms
+"@
+    [IO.File]::WriteAllText($licensePath, $license, [Text.Encoding]::UTF8)
+
     # Include the dependency list and the license/notice files shipped with the crates.
     $notices = [Text.StringBuilder]::new()
     [void]$notices.AppendLine('FakeTypingSound - third-party notices (including build tools)')
@@ -82,7 +99,7 @@ try {
 
     # Never archive the entire dist or docs directory, which may contain personal files.
     $zip = Join-Path $dist 'FakeTypingSound-Windows-x64.zip'
-    Compress-Archive -LiteralPath $exe,$guide,$noticePath -DestinationPath $zip -Force
+    Compress-Archive -LiteralPath $exe,$guide,$licensePath,$noticePath -DestinationPath $zip -Force
     Get-FileHash -Algorithm SHA256 -LiteralPath $zip,$exe
 } finally {
     Pop-Location

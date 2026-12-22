@@ -3,6 +3,8 @@ name = "fake-typing-sound"
 version = "0.2.12"
 edition = "2024"
 description = "FakeTypingSound"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/wei756/FakeTypingSound"
 
 [[bin]]
 name = "FakeTypingSound"
